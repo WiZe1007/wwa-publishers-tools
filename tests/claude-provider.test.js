@@ -8,7 +8,7 @@ process.env.ANTHROPIC_API_KEY = 'test-key-not-real';
 process.env.ANTHROPIC_MODEL = 'claude-sonnet-5-5';
 const { app } = require('../server');
 const actualFetch = global.fetch;
-const text = Array.from({ length: 80 }, (_, i) => `detail${i}`).join(' ');
+const text = Array.from({ length: 80 }, (_, i) => i === 0 ? 'Demo' : `detail${i}`).join(' ');
 const usage = { input_tokens: 120, output_tokens: 35 };
 const response = (value, stopReason = 'end_turn') => new Response(JSON.stringify({
   id: 'msg_test', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5',
@@ -18,9 +18,9 @@ const response = (value, stopReason = 'end_turn') => new Response(JSON.stringify
 
 const scenarios = [
   ['/api/aso', { appName: 'Demo', description: 'An offline garden guide.', screenshots: [] },
-    { short_description: 'Demo: Explore.', full_description: text }, 'fullDescription'],
+    { excluded_names: [], short_description: 'Demo: Explore.', full_description: text }, 'fullDescription'],
   ['/api/fix-spam', { appName: 'Demo', text: 'orchard '.repeat(8) + text },
-    { full_description: text }, 'fullDescription'],
+    { excluded_names: [], full_description: text }, 'fullDescription'],
   ['/api/localize', { locale: 'en-US', title: 'Demo', shortDescription: 'Explore gardens.', fullDescription: 'An offline garden guide.' },
     { title: 'Demo', shortDescription: 'Explore gardens.', fullDescription: text }, 'fullDescription']
 ];
@@ -46,8 +46,8 @@ for (const [route, payload, output, field] of scenarios) {
     assert.equal(requests[0].temperature, undefined);
     if (route !== '/api/localize') {
       const expectedProperties = route === '/api/aso'
-        ? { short_description: { type: 'string' }, full_description: { type: 'string' } }
-        : { full_description: { type: 'string' } };
+        ? { excluded_names: { type: 'array', items: { type: 'string' } }, short_description: { type: 'string' }, full_description: { type: 'string' } }
+        : { excluded_names: { type: 'array', items: { type: 'string' } }, full_description: { type: 'string' } };
       assert.deepEqual(requests[0].output_config?.format, {
         type: 'json_schema', schema: {
           type: 'object', properties: expectedProperties,
@@ -81,7 +81,7 @@ test('ASO screenshot selection is included in the enforced provider schema', asy
   t.mock.method(global, 'fetch', async (url, options) => {
     if (url !== 'https://api.anthropic.com/v1/messages') return actualFetch(url, options);
     request = JSON.parse(options.body);
-    return response(JSON.stringify({ short_description: 'Demo: Explore.', full_description: text, selected: [9, 8, 7, 6, 5, 4, 3, 2] }));
+    return response(JSON.stringify({ excluded_names: [], short_description: 'Demo: Explore.', full_description: text, selected: [9, 8, 7, 6, 5, 4, 3, 2] }));
   });
   const server = await new Promise(resolve => { const instance = app.listen(0, '127.0.0.1', () => resolve(instance)); });
   t.after(() => { server.closeAllConnections(); server.close(); });
@@ -92,7 +92,7 @@ test('ASO screenshot selection is included in the enforced provider schema', asy
   assert.equal(result.status, 200);
   assert.deepEqual((await result.json()).selected, [8, 7, 6, 5, 4, 3, 2, 1]);
   assert.deepEqual(request.output_config?.format.schema.properties.selected, { type: 'array', items: { type: 'integer' } });
-  assert.deepEqual(request.output_config?.format.schema.required, ['short_description', 'full_description', 'selected']);
+  assert.deepEqual(request.output_config?.format.schema.required, ['excluded_names', 'short_description', 'full_description', 'selected']);
 });
 
 test('provider diagnostics identify truncation without exposing listing text or credentials', async t => {

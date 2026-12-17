@@ -11,6 +11,7 @@ export function mount(root) {
 const state = {
   screenshots: [],          // {file, url}
   selectedIdx: null,        // AI-selected order (array of indices) or null
+  excludedNames: [],        // Additional names identified for this listing, also used during AI edits
   files: { apk: [], aab: [], banner: [], icon: [], ds: [], other: [] }
 };
 
@@ -231,7 +232,7 @@ $('genBtn').onclick = async () => {
     st.innerHTML = '<span class="spinner"></span>Готую чіткі скріншоти для AI…';
     const thumbs = await prepareAIScreenshots(screenshotSnapshot.map(s => s.file));
 
-    st.innerHTML = '<span class="spinner"></span>Claude генерує описи' + (screenshotSnapshot.length > 8 ? ', обирає 8 найкращих скріншотів' : '') + ' та перевіряє на переспам...';
+    st.innerHTML = '<span class="spinner"></span>Claude перевіряє назви й ключові слова, генерує описи' + (screenshotSnapshot.length > 8 ? ', обирає 8 найкращих скріншотів' : '') + ' та перевіряє повтори…';
     const data = await requestJson('/api/aso', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -251,6 +252,7 @@ $('genBtn').onclick = async () => {
 
     $('shortDesc').value = data.shortDescription || '';
     $('fullDesc').value = data.fullDescription || '';
+    state.excludedNames = data.excludedNames || [];
     $('asoResults').style.display = '';
     updCount();
     updFullCount();
@@ -328,12 +330,14 @@ $('fixSpamBtn').onclick = async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text, appName: $('appName').value.trim(), tone,
+        ...(state.excludedNames.length ? { excludedNames: state.excludedNames } : {}),
         unityRngMode: unityRngMode()
       })
     });
     if (typeof data.fullDescription !== 'string' || !data.fullDescription.trim() || !data.spamCheck)
       throw new Error('AI повернув неповний опис. Ваш поточний текст не змінено.');
     $('fullDesc').value = data.fullDescription;
+    state.excludedNames = data.excludedNames || state.excludedNames;
     updFullCount();
     showSpam(data.spamCheck, true);
     if (data.warning) st.textContent += ' ' + data.warning;

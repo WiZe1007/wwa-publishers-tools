@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { app, analyzeText } = require('../server');
 const { unityDescriptionRules } = require('../lib/description-prompts');
 
-const clean = Array.from({ length: 100 }, (_, i) => `detail${i}`).join(' ');
+const clean = Array.from({ length: 100 }, (_, i) => i === 0 ? 'Demo' : `detail${i}`).join(' ');
 const repeated = 'orchard '.repeat(12) + clean;
 const payload = { appName: 'Demo', description: 'A social casino with three reels, BAR symbols, virtual stakes and a SPIN button.',
   tone: 'tiktok_aso_unity', size: 'small', screenshots: [] };
@@ -30,7 +30,7 @@ async function fixture(t, outputs = [clean]) {
   app.locals.isAIConfigured = () => true;
   app.locals.callClaude = async content => {
     prompts.push(content.find(block => block.type === 'text').text);
-    return JSON.stringify({ short_description: 'Demo: Explore.', full_description: outputs[Math.min(prompts.length - 1, outputs.length - 1)] });
+    return JSON.stringify({ excluded_names: [], short_description: 'Demo: Explore.', full_description: outputs[Math.min(prompts.length - 1, outputs.length - 1)] });
   };
   const server = await new Promise(resolve => { const instance = app.listen(0, '127.0.0.1', () => resolve(instance)); });
   t.after(() => { server.closeAllConnections(); server.close(); Object.assign(app.locals, original); });

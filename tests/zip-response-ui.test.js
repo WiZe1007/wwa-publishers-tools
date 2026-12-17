@@ -380,3 +380,33 @@ test('ZIP export never bypasses a formatting defect even after a second click', 
   assert.match($('zipStatus').textContent, /оформлення/i);
   assert.equal($('zipBtn').disabled, false);
 });
+
+test('Release Package retains AI exclusions for edits without inserting them into exported descriptions', async () => {
+  const requests = [], zipEntries = [];
+  const $ = await mount(async (url, options) => {
+    requests.push(JSON.parse(options.body));
+    if (url === '/api/spam-check') return new Response(JSON.stringify(cleanSpam));
+    return new Response(JSON.stringify({
+      shortDescription: 'Demo: Stack blocks!', fullDescription: 'Stack blocks in Demo.',
+      excludedNames: ['Skyline Runner'], spamCheck: { clean: true, frequency: [], maxAllowed: 1 }
+    }));
+  }, { zipEntries });
+  await $('genBtn').onclick();
+  await $('fixSpamBtn').onclick();
+  assert.deepEqual(requests[1].excludedNames, ['Skyline Runner']);
+  await $('zipBtn').onclick();
+  const listing = zipEntries.find(entry => entry.name === 'How to Publish.txt').data;
+  assert.match(listing, /Demo: Stack blocks!/);
+  assert.doesNotMatch(listing, /Skyline Runner/);
+});
+
+test('a rejected brand review preserves existing descriptions and displays the server explanation', async () => {
+  const $ = await mount(async () => new Response(JSON.stringify({
+    code: 'brand_conflict', error: 'AI не зберіг точну назву застосунку або додав сторонню назву.'
+  }), { status: 422 }));
+  await $('genBtn').onclick();
+  assert.equal($('shortDesc').value, 'Previous short.');
+  assert.equal($('fullDesc').value, 'Previous full description.');
+  assert.match($('genStatus').textContent, /додав сторонню назву/);
+  assert.equal($('genBtn').disabled, false);
+});

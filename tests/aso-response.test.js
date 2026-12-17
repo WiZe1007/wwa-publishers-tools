@@ -3,9 +3,9 @@ const assert = require('node:assert/strict');
 const express = require('express');
 const { app } = require('../server');
 const { createAiRequest } = require('../lib/ai-request');
-const cleanText = Array.from({ length: 80 }, (_, i) => `detail${i}`).join(' ');
+const cleanText = Array.from({ length: 80 }, (_, i) => i === 0 ? 'Demo' : `detail${i}`).join(' ');
 const spamText = 'orchard '.repeat(8) + cleanText;
-const draft = { short_description: 'Demo: Explore.', full_description: cleanText };
+const draft = { excluded_names: [], short_description: 'Demo: Explore.', full_description: cleanText };
 const body = { appName: 'Demo', description: 'An offline garden guide.', tone: 'aso_pro', size: 'small', screenshots: [] };
 
 async function fixture(t, callClaude) {
@@ -49,7 +49,7 @@ test('manual formatting defects are repaired for free when there is no repetitio
 
 test('a 1637-character description flags seven spins at 2.29% and accepts six after repair', async t => {
   const words = ['spin', 'spin', 'spin', 'spin', 'spins', 'spins', 'spinning',
-    ...Array(6).fill('reels'), ...Array(12).fill('and')];
+    ...Array(6).fill('reels'), 'Demo', ...Array(11).fill('and')];
   const filler = Array.from({ length: 306 - words.length }, (_, index) => `w${index.toString(36).padStart(3, '0')}`);
   const extraChars = 1637 - [...words, ...filler].join(' ').length;
   const visible = [...words, ...filler.map((word, index) => index < extraChars ? `${word}x` : word)].join(' ');
@@ -60,7 +60,7 @@ test('a 1637-character description flags seven spins at 2.29% and accepts six af
   const post = await fixture(t, async content => {
     if (++calls === 1) return JSON.stringify({ ...draft, full_description: text });
     assert.match(content[0].text, /"spin".*must appear at most 6 times/);
-    return JSON.stringify({ full_description: repaired });
+    return JSON.stringify({ excluded_names: [], full_description: repaired });
   });
 
   const checked = await post('/api/spam-check', { text });
@@ -90,8 +90,8 @@ for (const tone of ['aso_rich_html', 'tiktok_aso_max_rich_html']) test(`${tone} 
       assert.match(prompt, /Players interact with virtual elements/);
       assert.match(prompt, /do not represent real-money gambling/);
     }
-    if (++calls === 1) return JSON.stringify({ short_description: '<b>Demo</b>: Explore.', full_description: '<b>orchard</b> '.repeat(8) + cleanText });
-    return JSON.stringify({ full_description: '<i>Explore gardens.</i>\n\n' + cleanText });
+    if (++calls === 1) return JSON.stringify({ excluded_names: [], short_description: '<b>Demo</b>: Explore.', full_description: '<b>orchard</b> '.repeat(8) + cleanText });
+    return JSON.stringify({ excluded_names: [], full_description: '<i>Explore gardens.</i>\n\n' + cleanText });
   });
   const { status, data } = await post('/api/aso', { ...body, tone });
   assert.equal(status, 200);
@@ -106,7 +106,7 @@ for (const markedUp of [true, false]) test(`manual repair of TikTok rich HTML ca
     assert.match(content[0].text, /ASO RICH HTML/);
     assert.match(content[0].text, /Real-money cash-outs are strictly blocked/);
     assert.match(content[0].text, /In-App Purchases/);
-    return JSON.stringify({ full_description: '<i>Explore gardens.</i>\n\n' + cleanText });
+    return JSON.stringify({ excluded_names: [], full_description: '<i>Explore gardens.</i>\n\n' + cleanText });
   });
   const { status, data } = await post('/api/fix-spam', {
     tone: 'tiktok_aso_max_rich_html',
@@ -157,13 +157,13 @@ test('ASO auto repair stops at two total provider calls even when spam remains',
 });
 test('manual spam repair also stops at two calls and preserves its best text', async t => {
   let calls = 0;
-  const post = await fixture(t, async () => { calls++; return JSON.stringify({ full_description: spamText }); });
+  const post = await fixture(t, async () => { calls++; return JSON.stringify({ excluded_names: [], full_description: spamText }); });
   const { status, data } = await post('/api/fix-spam', { appName: 'Demo', text: spamText });
   assert.equal(status, 200); assert.equal(calls, 2); assert.equal(data.fullDescription, spamText);
   assert.equal(data.spamCheck.clean, false);
 });
 test('manual repair restores the red bold opening when AI drops its formatting', async t => {
-  const post = await fixture(t, async () => JSON.stringify({ full_description: '<i>Explore gardens.</i>\n\n' + cleanText }));
+  const post = await fixture(t, async () => JSON.stringify({ excluded_names: [], full_description: '<i>Explore gardens.</i>\n\n' + cleanText }));
   const { status, data } = await post('/api/fix-spam', {
     text: '<b><font color="#D32F2F">' + 'orchard '.repeat(8) + '</font></b>\n\n' + cleanText
   });
@@ -317,4 +317,187 @@ test('disconnect cancels provider work and releases the concurrency slot', async
   assert.equal(firstSignal.aborted, true);
   const next = await fetch(url, { method: 'POST' });
   assert.equal(next.status, 200); assert.equal((await next.json()).value, 'done'); assert.equal(calls, 2);
+});
+
+test('brand review precedes writing and checks source matches without an extra AI call', async t => {
+  let request;
+  const post = await fixture(t, async (content, options) => {
+    request = { content, options };
+    return JSON.stringify(draft);
+  });
+  const { status, data } = await post('/api/aso', {
+    ...body, description: 'Ready to try ice fishing against the clock?', screenshots: [{ data: 'screen' }]
+  });
+  assert.equal(status, 200);
+  assert.equal(data.usage.calls, 1);
+  assert.equal(request.options.schema.required[0], 'excluded_names');
+  assert.match(request.options.system, /Before choosing keywords.*screenshots.*third-party trademarks/);
+  assert.match(request.options.system, /Ice Fishing, Tower Rush, Chicken Road/);
+  assert.match(request.options.system, /exact complete app name/);
+  assert.match(request.content.at(-1).text, /заміни такі згадки описом дій: Ice Fishing/);
+  assert.doesNotMatch(JSON.stringify(data), /excluded_names|ice fishing/i);
+});
+
+for (const appName of ['Tower Rush', 'Tower Rush 2', 'Towery Rushy', 'River & Lake (2+)', 'Sunrise Dash']) {
+  test(`the supplied name "${appName}" is allowed intact in both descriptions, even if flagged`, async t => {
+    const short = `${appName}: Line up each floor!`;
+    const full = `Time your drop in ${appName}. Stack blocks as high as possible.`;
+    const post = await fixture(t, async () => JSON.stringify({
+      excluded_names: [appName], short_description: short, full_description: full
+    }));
+    const { status, data } = await post('/api/aso', { ...body, appName, tone: 'aso_rich_html' });
+    assert.equal(status, 200);
+    assert.equal(data.usage.calls, 1);
+    assert.equal(data.shortDescription, short);
+    assert.equal(require('../public/js/description-format').formatDescription(data.fullDescription).text, full);
+  });
+}
+
+test('repair replaces both misleading keywords and a shortened title, preserving screenshot selection', async t => {
+  const calls = [];
+  const post = await fixture(t, async (content, options) => {
+    calls.push({ content, options });
+    return JSON.stringify(calls.length === 1
+      ? { excluded_names: [], short_description: 'Tower Rush: Drop a block!',
+          full_description: 'Try Tower Rush 2. Play <b>Tower</b>&nbsp;Rush!', selected: [9,8,7,6,5,4,3,2] }
+      : { excluded_names: [], short_description: 'Tower Rush 2: Stack blocks!',
+          full_description: 'Time your next drop in Tower Rush 2.' });
+  });
+  const { status, data } = await post('/api/aso', {
+    ...body, appName: 'Tower Rush 2', screenshots: Array.from({ length: 9 }, () => ({ data: 'image' }))
+  });
+  assert.equal(status, 200);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].content.length, 1);
+  assert.deepEqual(calls[1].options.schema.required, ['excluded_names', 'short_description', 'full_description']);
+  assert.match(calls[1].content[0].text, /exact complete app name "Tower Rush 2"/);
+  assert.equal(data.shortDescription, 'Tower Rush 2: Stack blocks!');
+  assert.equal(data.fullDescription, 'Time your next drop in Tower Rush 2.');
+  assert.deepEqual(data.selected, [8,7,6,5,4,3,2,1]);
+});
+
+test('reported names remain excluded during automatic and subsequent manual repairs', async t => {
+  const calls = [];
+  const post = await fixture(t, async (content, options) => {
+    calls.push({ content, options });
+    return JSON.stringify(calls.length === 1
+      ? { ...draft, excluded_names: ['Sunrise Dash'], full_description: 'Demo: Try sunrise-dash.' }
+      : { excluded_names: [], full_description: 'Guide the runner in Demo.' });
+  });
+  const { status, data } = await post();
+  assert.equal(status, 200);
+  assert.equal(data.fullDescription, 'Guide the runner in Demo.');
+  assert.deepEqual(data.excludedNames, ['Sunrise Dash']);
+  const manual = await post('/api/fix-spam', { appName: 'Demo', text: 'Demo: SunriseDash!', excludedNames: data.excludedNames });
+  assert.equal(manual.status, 200);
+  assert.equal(manual.data.fullDescription, data.fullDescription);
+  assert.equal(calls.length, 3);
+  for (const call of calls.slice(1)) {
+    assert.match(call.content[0].text, /Sunrise Dash/);
+    assert.match(call.options.system, /third-party trademarks/);
+    assert.deepEqual(call.options.schema.required, ['excluded_names', 'full_description']);
+  }
+});
+
+for (const [reason, appName, short, full] of [
+  ['lowercase rich opening from the report', 'Winter Fishing', 'Winter Fishing: Catch fish!',
+    '<b><font color="#D32F2F">Ready to try ice fishing against the clock?</font></b> Get Winter Fishing.'],
+  ['second title as a keyword', 'Tower Rush', 'Tower Rush: Stack blocks!', 'Tower Rush offers more Tower Rush.'],
+  ['extra keyword in short only', 'Towery Rushy', 'Towery Rushy: Play TowerRush!', 'Stack in Towery Rushy.'],
+  ['missing original name', 'Towery Rushy', 'Towery Rushy: Stack blocks!', 'Stack colorful floors.'],
+  ['rewritten name', 'Towery Rushy', 'Tower Rush: Stack blocks!', 'Welcome to Tower Rush.'],
+  ['other brand after the title', 'Chicken Road', 'Chicken Road: Jump!', 'Chicken Road with ice-fishing.'],
+  ['brand spanning a title boundary', 'Tower', 'Tower: Build up!', 'Tower Rush is here.']
+]) {
+  test(`no unsafe draft is returned after two attempts: ${reason}`, async t => {
+    let calls = 0;
+    const post = await fixture(t, async () => {
+      calls++;
+      return JSON.stringify({ excluded_names: [], short_description: short, full_description: full });
+    });
+    const { status, data } = await post('/api/aso', { ...body, appName, tone: 'aso_rich_html' });
+    assert.equal(calls, 2);
+    assert.equal(status, 422);
+    assert.equal(data.code, 'brand_conflict');
+    assert.equal(data.shortDescription, undefined);
+    assert.equal(data.fullDescription, undefined);
+  });
+}
+
+test('failed brand repair never exposes the unsafe draft, even on timeout', async t => {
+  let calls = 0;
+  const post = await fixture(t, async () => {
+    if (++calls === 1) return JSON.stringify({ ...draft, full_description: 'Demo: Try Chicken Road.' });
+    throw Object.assign(new Error('timeout'), { code: 'timeout' });
+  });
+  const { status, data } = await post();
+  assert.equal(status, 422);
+  assert.equal(calls, 2);
+  assert.doesNotMatch(JSON.stringify(data), /chicken road|fullDescription|shortDescription/i);
+});
+
+test('a better repetition score cannot win if the rewrite introduced an excluded name', async t => {
+  let calls = 0;
+  const post = await fixture(t, async () => JSON.stringify(++calls === 1
+    ? { ...draft, full_description: spamText }
+    : { excluded_names: [], full_description: 'Demo: Explore Chicken Road.' }));
+  const { status, data } = await post();
+  assert.equal(status, 200);
+  assert.equal(data.fullDescription, spamText);
+  assert.equal(data.spamCheck.clean, false);
+  assert.match(data.warning, /перевірку назв/);
+});
+
+test('manual AI repair keeps the exact title and removes extra brand mentions without keyword spam', async t => {
+  const post = await fixture(t, async () => JSON.stringify({
+    excluded_names: [], full_description: 'Cast your line in Ice Fishing.'
+  }));
+  const { status, data } = await post('/api/fix-spam', {
+    appName: 'Ice Fishing', text: 'Ice Fishing invites you to try Chicken Road.'
+  });
+  assert.equal(status, 200);
+  assert.equal(data.fixAttempts, 1);
+  assert.equal(data.fullDescription, 'Cast your line in Ice Fishing.');
+});
+
+test('missing or malformed AI brand reviews are rejected before using the descriptions', async t => {
+  const values = [undefined, 'ok', [null], [42], [' ']];
+  let calls = 0;
+  const post = await fixture(t, async () => JSON.stringify({ ...draft, excluded_names: values[calls++] }));
+  for (const _ of values) {
+    const { status, data } = await post();
+    assert.equal(status, 502);
+    assert.equal(data.code, 'invalid_response');
+    assert.equal(data.fullDescription, undefined);
+  }
+  assert.equal(calls, values.length);
+});
+
+test('repair of just the short description leaves a valid full description untouched', async t => {
+  const schemas = [];
+  const full = '<b>Jump</b> over the stream in Brook Trail.';
+  const post = await fixture(t, async (content, options) => {
+    schemas.push(options.schema.required);
+    return JSON.stringify(schemas.length === 1
+      ? { excluded_names: [], short_description: 'Brook Trail: Try Chicken Road!', full_description: full }
+      : { excluded_names: [], short_description: 'Brook Trail: Jump across streams!' });
+  });
+  const { status, data } = await post('/api/aso', { ...body, appName: 'Brook Trail' });
+  assert.equal(status, 200);
+  assert.deepEqual(schemas[1], ['excluded_names', 'short_description']);
+  assert.equal(data.shortDescription, 'Brook Trail: Jump across streams!');
+  assert.equal(data.fullDescription, full);
+  assert.equal(data.usage.calls, 2);
+});
+
+test('new exclusions from a rewrite are applied to unchanged fields and fallback drafts', async t => {
+  let calls = 0;
+  const post = await fixture(t, async () => JSON.stringify(++calls === 1
+    ? { ...draft, short_description: 'Demo: Try Skyline Runner!', full_description: spamText }
+    : { excluded_names: ['Skyline Runner'], full_description: cleanText }));
+  const { status, data } = await post();
+  assert.equal(status, 422);
+  assert.equal(calls, 2);
+  assert.equal(data.code, 'brand_conflict');
+  assert.equal(data.shortDescription, undefined);
 });

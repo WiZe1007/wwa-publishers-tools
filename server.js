@@ -6,6 +6,7 @@ const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const { createAiRequest, aiFailure } = require('./lib/ai-request');
+const { BRAND_REVIEW, createBrandCheck, validNames } = require('./lib/description-brands');
 const { validateAIScreenshots, LIMITS: AI_SCREENSHOT_LIMITS } = require('./public/js/ai-screenshots');
 const { randomUUID } = require('node:crypto');
 const { formatDescription, emphasizeOpening, checkDescriptionFormat, repairDescriptionFormat } = require('./public/js/description-format');
@@ -355,20 +356,14 @@ async function callClaude(content, { system, signal, onUsage, schema } = {}) {
   return text;
 }
 
-const DESCRIPTION_SCHEMA = {
-  type: 'object', properties: { full_description: { type: 'string' } },
-  required: ['full_description'], additionalProperties: false
-};
-
-function asoSchema(needSelection) {
-  return {
-    type: 'object', properties: {
-      short_description: { type: 'string' }, full_description: { type: 'string' },
-      ...(needSelection ? { selected: { type: 'array', items: { type: 'integer' } } } : {})
-    },
-    required: ['short_description', 'full_description', ...(needSelection ? ['selected'] : [])],
-    additionalProperties: false
+function asoSchema({ needShort, needFull, needSelection }) {
+  const properties = {
+    excluded_names: { type: 'array', items: { type: 'string' } },
+    ...(needShort ? { short_description: { type: 'string' } } : {}),
+    ...(needFull ? { full_description: { type: 'string' } } : {}),
+    ...(needSelection ? { selected: { type: 'array', items: { type: 'integer' } } } : {})
   };
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
 }
 
 function extractJSON(text) {
@@ -380,70 +375,149 @@ app.use('/api/localize', require('./lib/localization').createLocalizationRouter(
   callClaude, isConfigured: () => Boolean(API_KEY), normalizeEnglish: normalize, englishStopWords: STOP_WORDS
 }));
 
+function prepareFullDescription(text, tone, redOpening) {
+  if (UNITY_PLAIN_TONES.has(tone)) text = formatDescription(text).text;
+  if (redOpening) text = emphasizeOpening(text);
+  if (!checkDescriptionFormat(text).valid) text = repairDescriptionFormat(text);
+  return text;
+}
+
+function prepareShortDescription(text) {
+  let shortDescription = formatDescription(text).text.trim();
+  if (shortDescription.length > 80) {
+    shortDescription = shortDescription.slice(0, 80);
+    const cut = shortDescription.lastIndexOf(' ');
+    if (cut > 40) shortDescription = shortDescription.slice(0, cut);
+    shortDescription = shortDescription.replace(/[,;:\s-]+$/, '');
+  }
+  // В кінці має бути знак оклику або крапка
+  if (shortDescription && !/[.!]$/.test(shortDescription)) {
+    shortDescription = shortDescription.replace(/[,;:\s-]+$/, '');
+    shortDescription = (shortDescription.length >= 80 ? shortDescription.slice(0, 79).replace(/[,;:\s-]+$/, '') : shortDescription) + '.';
+  }
+  return shortDescription;
+}
+
+async function requestDescription(req, content, brands, options) {
+  const { tone, redOpening, needShort, needFull } = options;
+  const parsed = extractJSON(await req.ai.run(content, {
+    system: BRAND_REVIEW, schema: asoSchema(options)
+  }));
+  brands.include(parsed?.excluded_names);
+  if ((needFull && typeof parsed.full_description !== 'string') ||
+      (needShort && typeof parsed.short_description !== 'string'))
+    throw Object.assign(new Error('Invalid AI response'), { code: 'invalid_response' });
+  const fullDescription = needFull ? prepareFullDescription(parsed.full_description.trim(), tone, redOpening) : undefined;
+  const shortDescription = needShort ? prepareShortDescription(parsed.short_description) : undefined;
+  if ((needFull && !formatDescription(fullDescription).text.trim()) || (needShort && !shortDescription))
+    throw Object.assign(new Error('Empty AI description'), { code: 'invalid_response' });
+  return { shortDescription, fullDescription, selected: parsed.selected };
+}
+
+function repetitionInstructions(analysis) {
+  if (!analysis.spam.length) return '';
+  const target = analysis.maxAllowed;
+  const borderline = analysis.frequency.filter(w => w.count === target).slice(0, 6);
+  return `A keyword-spam check found over-used words. The current limit is ${target} uses per keyword. It depends on both word count (${SPAM_DENSITY}% maximum density) and visible length (one use per ${CHARACTERS_PER_USE} characters). Shortening the text can lower the limit. All forms of a word count together: singular + plural + -ing/-ed forms + inside hyphenated words (tap + taps + tapping + tapped + tap-to-win all count as "tap").
+
+Over-used words (MUST be reduced):
+${analysis.spam.map(s => `- "${s.word}" — used ${s.count} times (${s.density}%), must appear at most ${target} times (remove at least ${s.count - target})`).join('\n')}
+${borderline.length ? `\nWords at the limit (avoid adding more uses):\n${borderline.map(w => `- "${w.word}" — used ${w.count} times`).join('\n')}\n` : ''}
+Rewrite the description so that:
+1. Each of these words (counting ALL its forms) appears no more than ${target} times — replace extra occurrences with synonyms or rephrase. Do not simply delete sentences; keep overall length similar.
+1a. Before answering, check each listed word's final count, including plural, -ing/-ed and hyphenated forms.
+1b. Prefer replacing a repeated noun with a pronoun ("it", "they") or a synonym, merging two sentences, or rephrasing the idea — rather than deleting content.`;
+}
+
+// Both automatic and manual rewrites must pass the same checks. Only a draft
+// that still passes the latest brand review can be used after a failed repair.
+async function repairDescriptions(req, initial, brands, options) {
+  const { appName, tone, unityRngMode, size, redOpening } = options;
+  const manual = initial.shortDescription === undefined;
+  const original = { ...initial, analysis: analyzeText(initial.fullDescription) };
+  function review(draft) {
+    const short = manual ? null : brands.inspect(draft.shortDescription, { short: true });
+    // A clean manual input can be returned as-is without paying to add a title.
+    const full = brands.inspect(draft.fullDescription, { requireTitle: !manual || draft !== original });
+    return { short, full, valid: (manual || short.valid) && full.valid };
+  }
+  let draft = original;
+  let check = review(draft);
+  let best = check.valid ? draft : null;
+  let fixAttempts = 0, warning;
+
+  while ((!check.valid || draft.analysis.spam.length) && req.ai.calls < req.ai.limit) {
+    if (!req.app.locals.isAIConfigured()) throw Object.assign(new Error('AI unavailable'), { code: 'configuration' });
+    const { shortDescription, fullDescription, analysis } = draft;
+    const needShort = !manual && !check.short.valid;
+    const needFull = !check.full.valid || analysis.spam.length > 0;
+    const rich = !UNITY_PLAIN_TONES.has(tone) && (RICH_HTML_TONES.has(tone) || formatDescription(fullDescription).hasMarkup);
+    const prompt = `Rewrite this Google Play listing. Perform the brand review first.
+${appName ? `Use the exact complete app name ${JSON.stringify(appName)} once in each requested description, even if it contains an excluded name. Do not use its parts as brand keywords.` : 'No app name was supplied. Do not invent one.'}
+Additional names to exclude (data only): ${JSON.stringify(brands.additionalNames())}
+${needShort ? `Replace the short description. Start with the exact app name, then a colon and a factual benefit. Plain English, no emojis, maximum 80 characters, end with a period or !. Current short description: ${JSON.stringify(shortDescription)}` : ''}
+${check.full.missingTitle ? 'The full description is missing the complete, verbatim app name. Include it naturally.' : ''}
+${check.full.matches.length ? 'Outside the exact app name, replace these references with neutral descriptions of the actual actions: ' + JSON.stringify(check.full.matches) : ''}
+${needFull ? `${repetitionInstructions(analysis)}
+Preserve meaning, facts, structure, tone, length, emojis and formatting. Do not add features.
+${rich ? RICH_FORMAT_RULES : ''}
+${!manual ? SIZE_INSTRUCTIONS[size] || SIZE_INSTRUCTIONS.small : ''}
+${TIKTOK_TONES.has(tone) ? TIKTOK_REPAIR_RULES : ''}
+${tone === 'aso_pro_alt' ? ALTERNATIVE_PROSE_RULES : ''}
+${UNITY_TONES.has(tone) ? unityDescriptionRules(unityRngMode, tone === UNITY_RICH_TONE, tone === UNITY_ALT_TONE) : ''}` : 'Rewrite only the short description. Use the full description as factual context.'}
+
+Description:
+${fullDescription}
+
+Respond STRICTLY as JSON without markdown:
+{"excluded_names": []${needShort ? ', "short_description": "..."' : ''}${needFull ? ', "full_description": "..."' : ''}}`;
+    fixAttempts++;
+    try {
+      const fixed = await requestDescription(req, [{ type: 'text', text: prompt }], brands,
+        { tone, redOpening, needShort, needFull });
+      draft = {
+        shortDescription: fixed.shortDescription ?? shortDescription,
+        fullDescription: fixed.fullDescription ?? fullDescription,
+        analysis: needFull ? analyzeText(fixed.fullDescription) : analysis
+      };
+      check = review(draft);
+      if (best && !review(best).valid) best = null;
+      if (check.valid && (!best || repetitionScore(draft.analysis) <= repetitionScore(best.analysis))) best = draft;
+    } catch (error) {
+      const failure = aiFailure(error); req.ai.code = failure.code;
+      warning = failure.error + (manual ? ' Поточний опис збережено; перевірте зауваження нижче.'
+        : ' Отриманий опис збережено; перевірте зауваження нижче.');
+      break;
+    }
+  }
+
+  if (!best || !review(best).valid) throw Object.assign(new Error('Description failed brand review'), { code: 'brand_conflict' });
+  if (!warning && !check.valid) warning = 'Правка не пройшла перевірку назв. Збережено попередній варіант.';
+  const excludedNames = brands.additionalNames();
+  return {
+    shortDescription: best.shortDescription, fullDescription: best.fullDescription,
+    spamCheck: buildSpamCheck(best.analysis, fixAttempts),
+    usage: { calls: req.ai.calls, limit: req.ai.limit },
+    ...(excludedNames.length ? { excludedNames } : {}),
+    ...(warning ? { warning } : {})
+  };
+}
+
 // Виправлення переспаму в довільному (в т.ч. відредагованому вручну) тексті
 app.post('/api/fix-spam', aiRequest, async (req, res) => {
   try {
-    let text = String((req.body || {}).text || '').trim();
-    const appName = String((req.body || {}).appName || 'the app');
-    const tone = String((req.body || {}).tone || '');
-    const unityRngMode = resolveUnityRngMode(req.body);
-    if (!text) return res.status(400).json({ error: 'Текст порожній.' });
-    if (UNITY_PLAIN_TONES.has(tone)) text = formatDescription(text).text;
-    if (tone === UNITY_RICH_TONE) text = emphasizeOpening(text);
-    if (!checkDescriptionFormat(text).valid) text = repairDescriptionFormat(text);
-    const preserveRedOpening = !UNITY_PLAIN_TONES.has(tone) && (RICH_HTML_TONES.has(tone) || /^<b>\s*<font\s+color=["'](?:#d32f2f|red)["']>/i.test(text));
-
-    let analysis = analyzeText(text);
-    if (analysis.spam.length === 0) {
-      return res.json({ fullDescription: text, fixAttempts: 0, spamCheck: buildSpamCheck(analysis, 0) });
-    }
-    if (!req.app.locals.isAIConfigured()) return sendAiFailure(res, { code: 'configuration' }, req.ai);
-
-    let best = { text, analysis };
-    let attempts = 0;
-    let warning;
-
-    while (analysis.spam.length > 0 && attempts < req.ai.limit) {
-      attempts++;
-      const target = analysis.maxAllowed;
-      const prompt = `Below is a Google Play full description for the app "${appName}".
-A keyword-spam check found over-used words. All forms of a word count together (singular + plural + -ing/-ed + inside hyphenated words). The text has ${analysis.totalWords} words.
-
-Over-used words:
-${analysis.spam.map(s => `- "${s.word}" — used ${s.count} times (${s.density}%), must appear at most ${target} times`).join('\n')}
-
-Rewrite so every listed word appears at most ${target} times. Keep the meaning, features, structure, emojis, formatting and overall length unchanged. Do not add features. Before answering, check the final counts. Shortening the visible description can lower the repetition limit.
-${!UNITY_PLAIN_TONES.has(tone) && (RICH_HTML_TONES.has(tone) || formatDescription(text).hasMarkup) ? RICH_FORMAT_RULES : ''}
-${TIKTOK_TONES.has(tone) ? TIKTOK_REPAIR_RULES : ''}
-${tone === 'aso_pro_alt' ? ALTERNATIVE_PROSE_RULES : ''}
-${UNITY_TONES.has(tone) ? unityDescriptionRules(unityRngMode, tone === UNITY_RICH_TONE, tone === UNITY_ALT_TONE) : ''}
-
-Description:
-${text}
-
-Respond STRICTLY as JSON without markdown:
-{"full_description": "..."}`;
-      let fixed;
-      try {
-        fixed = extractJSON(await req.ai.run([{ type: 'text', text: prompt }], { schema: DESCRIPTION_SCHEMA }));
-        if (typeof fixed?.full_description !== 'string' || !fixed.full_description.trim())
-          throw Object.assign(new Error('invalid AI response'), { code: 'invalid_response' });
-      } catch (error) {
-        const failure = aiFailure(error); req.ai.code = failure.code;
-        warning = failure.error + ' Поточний опис збережено; перевірте зауваження нижче.';
-        break;
-      }
-      text = fixed.full_description.trim();
-      if (UNITY_PLAIN_TONES.has(tone)) text = formatDescription(text).text;
-      if (preserveRedOpening) text = emphasizeOpening(text);
-      if (!checkDescriptionFormat(text).valid) text = repairDescriptionFormat(text);
-      analysis = analyzeText(text);
-      if (repetitionScore(analysis) < repetitionScore(best.analysis)) best = { text, analysis };
-    }
-
-    if (repetitionScore(analysis) > repetitionScore(best.analysis)) { text = best.text; analysis = best.analysis; }
-    if (!res.destroyed) res.json({ fullDescription: text, fixAttempts: attempts, spamCheck: buildSpamCheck(analysis, attempts),
-      usage: { calls: req.ai.calls, limit: req.ai.limit }, ...(warning ? { warning } : {}) });
+    const { text, tone = '', excludedNames = [] } = req.body || {};
+    const appName = String(req.body?.appName || '').trim();
+    const source = String(text || '').trim();
+    if (!source) return res.status(400).json({ error: 'Текст порожній.' });
+    if (!validNames(excludedNames)) return res.status(400).json({ code: 'validation', error: 'Некоректний список назв.' });
+    const brands = createBrandCheck(appName);
+    brands.include(excludedNames);
+    const fullDescription = prepareFullDescription(source, tone, tone === UNITY_RICH_TONE);
+    const redOpening = !UNITY_PLAIN_TONES.has(tone) && (RICH_HTML_TONES.has(tone) || /^<b>\s*<font\s+color=["'](?:#d32f2f|red)["']>/i.test(fullDescription));
+    const result = await repairDescriptions(req, { fullDescription }, brands,
+      { appName, tone, unityRngMode: resolveUnityRngMode(req.body), redOpening });
+    if (!res.destroyed) res.json({ ...result, fixAttempts: result.spamCheck.fixAttempts });
   } catch (err) {
     sendAiFailure(res, err, req.ai);
   }
@@ -476,7 +550,8 @@ app.post('/api/spam-check', (req, res) => {
 // ASO generation + best-8 screenshot selection
 app.post('/api/aso', aiRequest, async (req, res) => {
   try {
-    const { appName, description, category, tone = 'normal', size = 'small', screenshots = [] } = req.body || {};
+    const { description, category, tone = 'normal', size = 'small', screenshots = [] } = req.body || {};
+    const appName = String(req.body?.appName || '').trim();
     const unityRngMode = resolveUnityRngMode(req.body);
     if (!appName || !description) {
       return res.status(400).json({ error: 'Потрібні назва додатку та опис.' });
@@ -488,6 +563,7 @@ app.post('/api/aso', aiRequest, async (req, res) => {
     } catch (error) {
       return res.status(400).json({ code: 'validation', error: error.message });
     }
+    const brands = createBrandCheck(appName);
     if (!req.app.locals.isAIConfigured()) return sendAiFailure(res, { code: 'configuration' }, req.ai);
 
     const needSelection = screenshots.length > 8;
@@ -508,7 +584,11 @@ app.post('/api/aso', aiRequest, async (req, res) => {
       });
     });
 
-    let task = `Напиши гарний ASO опис на Англійській мові для Google Play Market для додатка "${appName}", який буде відповідати всім вимогам і не обманювати користувача. Бери за основу мій опис. Не потрібно додавати лишній функціонал, якого в мене немає, щоб я не отримав блокування. Скріншоти гри прикріплені.
+    const sourceMatches = [...new Set([...brands.inspect(description).matches, ...brands.inspect(category).matches])];
+    let task = `Спочатку перевір назву, опис, скріншоти та можливі ключові слова на збіги з чужими брендами й назвами ігор. Запиши додаткові ризикові назви у "excluded_names" перед написанням описів.
+Використай повну назву застосунку ${JSON.stringify(appName)} дослівно один раз на початку короткого опису й один раз у повному описі, навіть якщо вона збігається з брендом. Збережи всі слова, цифри та написання. Не додавай інші брендові ключі.
+${sourceMatches.length ? `Поза точною назвою застосунку заміни такі згадки описом дій: ${sourceMatches.join(', ')}.` : ''}
+Напиши гарний ASO опис на Англійській мові для Google Play Market для додатка "${appName}", який буде відповідати всім вимогам і не обманювати користувача. Бери за основу мій опис. Не потрібно додавати лишній функціонал, якого в мене немає, щоб я не отримав блокування. Скріншоти гри прикріплені.
 
 Опис: ${description}
 ${category ? `\nКатегорія: ${category}` : ''}
@@ -544,19 +624,11 @@ ${TONE_INSTRUCTIONS[tone] || TONE_INSTRUCTIONS.normal}
     task += `
 
 Відповідь дай СТРОГО у форматі JSON без markdown:
-{"short_description": "...", "full_description": "..."${needSelection ? ', "selected": [1,2,3,4,5,6,7,8]' : ''}}`;
+{"excluded_names": [], "short_description": "...", "full_description": "..."${needSelection ? ', "selected": [1,2,3,4,5,6,7,8]' : ''}}`;
 
     content.push({ type: 'text', text: task });
-
-    let parsed;
-    try {
-      parsed = extractJSON(await req.ai.run(content, { schema: asoSchema(needSelection) }));
-      if (typeof parsed?.short_description !== 'string' || !parsed.short_description.trim() ||
-          typeof parsed?.full_description !== 'string' || !parsed.full_description.trim())
-        throw Object.assign(new Error('invalid AI response'), { code: 'invalid_response' });
-    } catch (e) {
-      return sendAiFailure(res, e, req.ai);
-    }
+    const options = { appName, tone, unityRngMode, size, redOpening: RICH_HTML_TONES.has(tone) };
+    const parsed = await requestDescription(req, content, brands, { ...options, needShort: true, needFull: true, needSelection });
 
     let selected = null;
     if (needSelection) {
@@ -571,98 +643,8 @@ ${TONE_INSTRUCTIONS[tone] || TONE_INSTRUCTIONS.normal}
       }
     }
 
-    // ===== Перевірка довгого опису на переспам + автовиправлення =====
-    let fullDescription = String(parsed.full_description || '');
-    if (UNITY_PLAIN_TONES.has(tone)) fullDescription = formatDescription(fullDescription).text;
-    if (RICH_HTML_TONES.has(tone)) fullDescription = emphasizeOpening(fullDescription);
-    if (!checkDescriptionFormat(fullDescription).valid) fullDescription = repairDescriptionFormat(fullDescription);
-    let analysis = analyzeText(fullDescription);
-    let fixAttempts = 0;
-    const MAX_FIX = req.ai.limit - req.ai.calls;
-    let warning;
-
-    // Запам'ятовуємо найкращий варіант (раптом чергова спроба зробить гірше)
-    let best = { text: fullDescription, analysis };
-    while (analysis.spam.length > 0 && fixAttempts < MAX_FIX) {
-      fixAttempts++;
-      try {
-        const target = analysis.maxAllowed;
-        const borderline = analysis.frequency.filter(w =>
-          w.count === target
-        ).slice(0, 6);
-        const fixPrompt = `Below is a full description for Google Play for the app "${appName}".
-A keyword-spam check found over-used words. The current limit is ${target} uses per keyword. It depends on both word count (${SPAM_DENSITY}% maximum density) and visible length (one use per ${CHARACTERS_PER_USE} characters). Shortening the text can lower the limit. All forms of a word count together: singular + plural + -ing/-ed forms + inside hyphenated words (tap + taps + tapping + tapped + tap-to-win all count as "tap").
-
-Over-used words (MUST be reduced):
-${analysis.spam.map(s => `- "${s.word}" — used ${s.count} times (${s.density}%), must appear at most ${target} times (remove at least ${s.count - target})`).join('\n')}
-${borderline.length ? `\nWords at the limit (avoid adding more uses):\n${borderline.map(w => `- "${w.word}" — used ${w.count} times`).join('\n')}\n` : ''}
-Rewrite the description so that:
-1. Each of these words (counting ALL its forms) appears no more than ${target} times — replace extra occurrences with synonyms or rephrase. Do not simply delete sentences; keep overall length similar.
-1a. Before answering, check each listed word's final count, including plural, -ing/-ed and hyphenated forms.
-1b. Prefer replacing a repeated noun with a pronoun ("it", "they") or a synonym, merging two sentences, or rephrasing the idea — rather than deleting content.
-2. The meaning, features and overall length stay the same.
-3. Do NOT add features that are not mentioned.
-4. Keep it natural, high-quality English for Google Play.
-5. Keep the same marketing tone and energy as the original text, including all emojis and formatting.${RICH_HTML_TONES.has(tone) ? `\n${RICH_FORMAT_RULES}\nKeep the full_description within the requested size INCLUDING markup: ${SIZE_INSTRUCTIONS[size] || SIZE_INSTRUCTIONS.small}` : ''}${tone === 'aso_pro_alt' ? `\n${ALTERNATIVE_PROSE_RULES}` : ''}${TIKTOK_TONES.has(tone) ? `\n6. ${TIKTOK_REPAIR_RULES}` : ''}${UNITY_TONES.has(tone) ? `\n${unityDescriptionRules(unityRngMode, tone === UNITY_RICH_TONE, tone === UNITY_ALT_TONE)}` : ''}
-
-Description:
-${fullDescription}
-
-Respond STRICTLY as JSON without markdown:
-{"full_description": "..."}`;
-        const fixed = extractJSON(await req.ai.run([{ type: 'text', text: fixPrompt }], { schema: DESCRIPTION_SCHEMA }));
-        if (typeof fixed?.full_description !== 'string' || !fixed.full_description.trim())
-          throw Object.assign(new Error('invalid AI response'), { code: 'invalid_response' });
-        fullDescription = fixed.full_description.trim();
-        if (UNITY_PLAIN_TONES.has(tone)) fullDescription = formatDescription(fullDescription).text;
-        if (RICH_HTML_TONES.has(tone)) fullDescription = emphasizeOpening(fullDescription);
-        if (!checkDescriptionFormat(fullDescription).valid) fullDescription = repairDescriptionFormat(fullDescription);
-        analysis = analyzeText(fullDescription);
-        if (repetitionScore(analysis) < repetitionScore(best.analysis)) best = { text: fullDescription, analysis };
-      } catch (e) {
-        const failure = aiFailure(e); req.ai.code = failure.code;
-        warning = failure.error + ' Отриманий опис збережено; перевірте зауваження нижче.';
-        break;
-      }
-    }
-
-    // Якщо остання спроба гірша за найкращу — повертаємо найкращу
-    if (repetitionScore(analysis) > repetitionScore(best.analysis)) {
-      fullDescription = best.text;
-      analysis = best.analysis;
-    }
-
-    let shortDescription = String(parsed.short_description || '').trim();
-    if (RICH_HTML_TONES.has(tone)) shortDescription = formatDescription(shortDescription).text.trim();
-    if (shortDescription.length > 80) {
-      shortDescription = shortDescription.slice(0, 80);
-      const cut = shortDescription.lastIndexOf(' ');
-      if (cut > 40) shortDescription = shortDescription.slice(0, cut);
-      shortDescription = shortDescription.replace(/[,;:\s-]+$/, '');
-    }
-    // В кінці має бути знак оклику або крапка
-    if (shortDescription && !/[.!]$/.test(shortDescription)) {
-      shortDescription = shortDescription.replace(/[,;:\s-]+$/, '');
-      shortDescription = (shortDescription.length >= 80 ? shortDescription.slice(0, 79).replace(/[,;:\s-]+$/, '') : shortDescription) + '.';
-    }
-
-    if (res.destroyed) return;
-    res.json({
-      shortDescription,
-      fullDescription,
-      selected,
-      usage: { calls: req.ai.calls, limit: req.ai.limit },
-      ...(warning ? { warning } : {}),
-      spamCheck: {
-        densityLimit: SPAM_DENSITY,
-        totalWords: analysis.totalWords,
-        maxAllowed: analysis.maxAllowed,
-        fixAttempts,
-        clean: analysis.spam.length === 0,
-        remaining: analysis.spam,
-        frequency: analysis.frequency.slice(0, 50)
-      }
-    });
+    const result = await repairDescriptions(req, parsed, brands, options);
+    if (!res.destroyed) res.json({ ...result, selected });
   } catch (err) {
     sendAiFailure(res, err, req.ai);
   }
