@@ -67,7 +67,8 @@ function browserFixture(t, { pngData = 'cG5n', jpegData = 'anBlZw==', nullContex
       toDataURL(type, quality) {
         if (encodeError) throw new Error('encoder failed');
         calls.push(['encode', type, quality, this.width, this.height]);
-        return `data:${type};base64,${type === 'image/png' ? pngData : jpegData}`;
+        const data = type === 'image/png' ? pngData : jpegData;
+        return `data:${type};base64,${typeof data === 'function' ? data(quality, this.width) : data}`;
       } };
     canvases.push(canvas); return canvas;
   } };
@@ -102,8 +103,38 @@ test('oversized PNG encoding falls back to high-quality JPEG without reducing di
   const [image] = await prepareAIScreenshots([{ name: 'photo.png', width: 1080, height: 1920 }]);
   assert.equal(image.mediaType, 'image/jpeg');
   assert.deepEqual([image.width, image.height], [1080, 1920]);
-  assert.ok(fixture.calls.some(call => call[0] === 'encode' && call[1] === 'image/jpeg' && call[2] >= 0.9));
+  assert.deepEqual(fixture.calls.filter(call => call[1] === 'image/jpeg').map(call => call[2]), [0.94]);
   assert.ok(fixture.calls.some(call => call[0] === 'background' && call[1] === '#fff'));
+});
+
+test('JPEG falls back to 90% for both the full view and small-text details', async t => {
+  const tooLarge = 'a'.repeat(LIMITS.maxImageBase64Bytes + 4);
+  const fixture = browserFixture(t, { pngData: tooLarge, jpegData: q => q > 0.9 ? tooLarge : 'anBlZw==' });
+  const [image] = await prepareAIScreenshots([{ name: 'long.png', width: 1080, height: 6000 }]);
+  const frames = [image, ...image.details];
+  assert.equal(frames.length, 4);
+  assert.ok(frames.every(frame => frame.mediaType === 'image/jpeg' && frame.data === 'anBlZw=='));
+  assert.deepEqual(fixture.calls.filter(call => call[1] === 'image/jpeg').map(call => call[2]),
+    frames.flatMap(() => [0.94, 0.9]));
+});
+
+test('a detailed JPEG may exceed the average while the full set still fits at 90% or higher', async t => {
+  const mib = 1024 * 1024;
+  const large = 'a'.repeat(7 * mib), small = 'b'.repeat(3 * mib);
+  browserFixture(t, { pngData: large, jpegData: (quality, width) => width === 1080 ? large : small });
+  const files = [1080, 720, 720, 720].map(width => ({ width, height: 1920 }));
+  const shots = await prepareAIScreenshots(files);
+  assert.deepEqual(shots.map(s => s.data.length / mib), [7, 3, 3, 3]);
+  assert.equal(validateAIScreenshots(shots).base64Bytes, LIMITS.maxTotalBase64Bytes);
+});
+
+test('the total image limit still applies when every JPEG fits its individual limit', async t => {
+  const data = 'a'.repeat(LIMITS.maxTotalBase64Bytes / 4 + 4);
+  const fixture = browserFixture(t, { pngData: data, jpegData: data });
+  const files = Array.from({ length: 4 }, () => ({ width: 1080, height: 1920 }));
+  await assert.rejects(prepareAIScreenshots(files), /90%/);
+  assert.equal(fixture.revoked.length, files.length);
+  assert.ok(fixture.canvases.every(canvas => canvas.width === 0 && canvas.height === 0));
 });
 
 test('a set of eight large PNGs fits the server memory budget without dropping or resizing screenshots', async t => {
@@ -129,11 +160,13 @@ for (const [label, options, file] of [
   assert.ok(fixture.canvases.every(canvas => canvas.width === 0 && canvas.height === 0));
 });
 
-test('image byte budgets fail before sending unreadably compressed or discarded screenshots', async t => {
+test('rejects a screenshot that would fit only below 90% JPEG quality', async t => {
   const tooLarge = 'a'.repeat(LIMITS.maxImageBase64Bytes + 4);
-  const fixture = browserFixture(t, { pngData: tooLarge, jpegData: tooLarge });
-  await assert.rejects(prepareAIScreenshots([{ name: 'photo.png', width: 1080, height: 1920 }]), /обсяг|розмір/i);
+  const fixture = browserFixture(t, { pngData: tooLarge, jpegData: q => q >= 0.9 ? tooLarge : 'anBlZw==' });
+  await assert.rejects(prepareAIScreenshots([{ name: 'photo.png', width: 1080, height: 1920 }]), /90%/);
+  assert.deepEqual(fixture.calls.filter(call => call[1] === 'image/jpeg').map(call => call[2]), [0.94, 0.9]);
   assert.deepEqual(fixture.revoked, ['blob:1']);
+  assert.equal(fixture.canvases[0].width, 0);
 });
 
 test('validation accepts legacy screenshots and counts nested detail images', () => {

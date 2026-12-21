@@ -121,7 +121,10 @@
     return value.slice(prefix.length);
   }
 
-  function encodeFrame(image, area, byteBudget) {
+  function encodeFrame(image, area, remainingBytes, remainingFrames) {
+    // Use the average to pick a quality, not as a hard cap. A detailed frame
+    // can take more space at 90% if simpler frames leave room in the batch.
+    const byteBudget = Math.min(LIMITS.maxImageBase64Bytes, Math.floor(remainingBytes / remainingFrames));
     const canvas = document.createElement('canvas');
     try {
       canvas.width = area.width; canvas.height = area.height;
@@ -140,13 +143,13 @@
         context.fillRect(0, 0, canvas.width, canvas.height);
         context.restore();
         mediaType = 'image/jpeg';
-        for (const quality of [0.94, 0.9, 0.85, 0.8]) {
+        for (const quality of [0.94, 0.9]) {
           data = dataFromCanvas(canvas, mediaType, quality);
           if (data.length <= byteBudget) break;
         }
       }
-      if (data.length > byteBudget)
-        throw new Error('Обсяг скріншота завеликий для чіткої передачі. Додайте менше файлів або розділіть велике зображення.');
+      if (data.length > LIMITS.maxImageBase64Bytes || data.length > remainingBytes)
+        throw new Error('Скріншот завеликий навіть за якості JPEG 90%. Додайте менше файлів або розділіть велике зображення. AI-запит не надсилався.');
       return { mediaType, data, width: area.width, height: area.height };
     } finally {
       canvas.width = 0; canvas.height = 0;
@@ -174,9 +177,7 @@
           throw new Error('Загальний обсяг зображень і фрагментів завеликий. Додайте менше скріншотів для однієї генерації.');
         const encoded = areas.map((area, areaIndex) => {
           const remaining = files.length - index - 1 + areas.length - areaIndex;
-          const budget = Math.min(LIMITS.maxImageBase64Bytes,
-            Math.floor((LIMITS.maxTotalBase64Bytes - base64Bytes) / remaining));
-          const frame = encodeFrame(image, area, budget);
+          const frame = encodeFrame(image, area, LIMITS.maxTotalBase64Bytes - base64Bytes, remaining);
           base64Bytes += frame.data.length;
           return frame;
         });
