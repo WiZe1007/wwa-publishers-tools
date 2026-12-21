@@ -106,6 +106,18 @@ test('oversized PNG encoding falls back to high-quality JPEG without reducing di
   assert.ok(fixture.calls.some(call => call[0] === 'background' && call[1] === '#fff'));
 });
 
+test('a set of eight large PNGs fits the server memory budget without dropping or resizing screenshots', async t => {
+  const mib = 1024 * 1024;
+  const fixture = browserFixture(t, { pngData: 'a'.repeat(7 * mib), jpegData: 'b'.repeat(2 * mib) });
+  const files = Array.from({ length: 8 }, (_, i) => ({ name: i + '.png', width: 1080, height: 1920 }));
+  const results = await prepareAIScreenshots(files);
+  assert.equal(results.length, files.length);
+  assert.ok(results.every(image => image.width === 1080 && image.height === 1920));
+  assert.ok(results.some(image => image.mediaType === 'image/jpeg'));
+  assert.equal(validateAIScreenshots(results).base64Bytes, LIMITS.maxTotalBase64Bytes);
+  assert.equal(fixture.revoked.length, files.length);
+});
+
 for (const [label, options, file] of [
   ['decode', {}, { name: 'broken.png', width: 1080, height: 1920, decodeError: true }],
   ['canvas', { nullContext: true }, { name: 'phone.png', width: 1080, height: 1920 }],

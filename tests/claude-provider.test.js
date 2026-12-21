@@ -80,17 +80,22 @@ test('ASO screenshot selection is included in the enforced provider schema', asy
   let request;
   t.mock.method(global, 'fetch', async (url, options) => {
     if (url !== 'https://api.anthropic.com/v1/messages') return actualFetch(url, options);
-    request = JSON.parse(options.body);
+    assert.ok(options.body instanceof Blob);
+    request = JSON.parse(await options.body.text());
     return response(JSON.stringify({ excluded_names: [], short_description: 'Demo: Explore.', full_description: text, selected: [9, 8, 7, 6, 5, 4, 3, 2] }));
   });
   const server = await new Promise(resolve => { const instance = app.listen(0, '127.0.0.1', () => resolve(instance)); });
   t.after(() => { server.closeAllConnections(); server.close(); });
   const result = await actualFetch(`http://127.0.0.1:${server.address().port}/api/aso`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ appName: 'Demo', description: 'A garden guide.', screenshots: Array.from({ length: 9 }, () => ({ data: 'fixture', mediaType: 'image/jpeg' })) })
+    body: JSON.stringify({ appName: 'Demo', description: 'Гра "Сад" 🌱', screenshots: Array.from({ length: 9 }, (_, i) => ({ data: 'fixture' + i, mediaType: 'image/jpeg' })) })
   });
   assert.equal(result.status, 200);
   assert.deepEqual((await result.json()).selected, [8, 7, 6, 5, 4, 3, 2, 1]);
+  const blocks = request.messages[0].content;
+  assert.match(blocks.at(-1).text, /Гра "Сад" 🌱/);
+  assert.deepEqual(blocks.filter(b => b.type === 'image').map(b => b.source.data),
+    Array.from({ length: 9 }, (_, i) => 'fixture' + i));
   assert.deepEqual(request.output_config?.format.schema.properties.selected, { type: 'array', items: { type: 'integer' } });
   assert.deepEqual(request.output_config?.format.schema.required, ['excluded_names', 'short_description', 'full_description', 'selected']);
 });

@@ -33,12 +33,37 @@ app.use((req, res, next) => {
   if (['/api/health', '/api/aso', '/api/fix-spam'].includes(req.path)) {
     const id = randomUUID(), started = Date.now();
     res.setHeader('X-Request-Id', id);
-    console.info('API received', JSON.stringify({ id, route: req.path, method: req.method }));
-    res.once('finish', () => console.info('API completed', JSON.stringify({ id, status: res.statusCode, durationMs: Date.now() - started })));
+    console.info('API received', JSON.stringify({ id, route: req.path, method: req.method,
+      contentLength: req.headers['content-length'] }));
+    res.once('finish', () => console.info('API completed', JSON.stringify({ id, status: res.statusCode,
+      durationMs: Date.now() - started, uploadBytes: res.locals.uploadBytes })));
   }
   next();
 });
-app.use(express.json({ limit: '80mb' }));
+// Reserve capacity before Express buffers or parses screenshots. Unknown and
+// compressed lengths must reserve the full allowance, even for chunked uploads.
+const uploads = new Map();
+function reserveUpload(req, res, next) {
+  const max = AI_SCREENSHOT_LIMITS.requestBytes;
+  const size = req.headers['content-encoding'] ? max : Number(req.headers['content-length']) || max;
+  if (size > max) return next(); // The JSON parser returns 413 without decoding.
+  const used = [...uploads.values()].reduce((sum, bytes) => sum + bytes, 0);
+  if (uploads.size >= 2 || used + size > max) {
+    req.resume();
+    return res.status(429).json({ code: 'busy', error: 'Сервер обробляє інший пакет скріншотів. Спробуйте за хвилину. AI-запит не надсилався.' });
+  }
+  uploads.set(res, size);
+  res.once('close', () => uploads.delete(res));
+  next();
+}
+app.post('/api/aso', reserveUpload, express.json({
+  limit: AI_SCREENSHOT_LIMITS.requestBytes,
+  // With verify, body-parser collects bytes before decoding UTF-8 once. Record
+  // only the actual byte count, also for compressed or chunked requests.
+  verify(req, res, buffer) { res.locals.uploadBytes = buffer.length; }
+}));
+// All other endpoints accept only text. Express skips already parsed requests.
+app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public'), {
   setHeaders(res, filePath) {
     // Versioned background files are safe to retain across visits and deploys.
@@ -319,6 +344,20 @@ const SIZE_INSTRUCTIONS = {
   large: 'Обсяг повного опису: до 3500 символів ВКЛЮЧНО З ПРОБІЛАМИ (орієнтовно 2800–3500).'
 };
 
+// Encode image blocks separately so one non-ASCII character in the prompt
+// cannot turn the whole base64 payload into a second UTF-16 string. A Blob
+// gives fetch a known content length and streams its parts without joining them.
+function claudeBody(options, content) {
+  if (!Array.isArray(content) || !content.some(block => block.type === 'image'))
+    return JSON.stringify({ ...options, messages: [{ role: 'user', content }] });
+  const parts = [JSON.stringify(options).slice(0, -1), ',"messages":[{"role":"user","content":['];
+  for (const [index, block] of content.entries()) {
+    if (index) parts.push(',');
+    parts.push(new Blob([JSON.stringify(block)]));
+  }
+  return new Blob([...parts, ']}]}'], { type: 'application/json' });
+}
+
 // Виклик Claude API
 async function callClaude(content, { system, signal, onUsage, schema } = {}) {
   const resp = await fetch('https://api.anthropic.com/v1/messages', {
@@ -329,16 +368,15 @@ async function callClaude(content, { system, signal, onUsage, schema } = {}) {
       'anthropic-version': '2023-06-01',
       'content-type': 'application/json'
     },
-    body: JSON.stringify({
+    body: claudeBody({
       model: MODEL,
       max_tokens: 4000,
       // Sonnet 5.5 otherwise enables adaptive thinking by default. This app
       // makes single-turn, tool-free requests; retain its previous text budget.
       ...(MODEL === 'claude-sonnet-5-5' ? { thinking: { type: 'between_tools' } } : {}),
       ...(schema ? { output_config: { format: { type: 'json_schema', schema } } } : {}),
-      ...(system ? { system } : {}),
-      messages: [{ role: 'user', content }]
-    })
+      ...(system ? { system } : {})
+    }, content)
   });
   if (!resp.ok) {
     await resp.text();
@@ -551,14 +589,15 @@ app.post('/api/spam-check', (req, res) => {
 app.post('/api/aso', aiRequest, async (req, res) => {
   try {
     const { description, category, tone = 'normal', size = 'small', screenshots = [] } = req.body || {};
-    const appName = String(req.body?.appName || '').trim();
+    const appName = typeof req.body?.appName === 'string' ? req.body.appName.trim() : '';
     const unityRngMode = resolveUnityRngMode(req.body);
-    if (!appName || !description) {
+    if (!appName || typeof description !== 'string' || !description.trim()) {
       return res.status(400).json({ error: 'Потрібні назва додатку та опис.' });
     }
+    if (appName.length > 80 || description.length > 128 * 1024 ||
+        (category != null && (typeof category !== 'string' || category.length > 1024)))
+      return res.status(400).json({ code: 'validation', error: 'Перевірте довжину назви, категорії та опису. AI-запит не надсилався.' });
     try {
-      if (Buffer.byteLength(JSON.stringify(req.body || {}), 'utf8') > AI_SCREENSHOT_LIMITS.requestBytes)
-        throw new Error('Забагато даних для одного AI-запиту. Зменште кількість скріншотів.');
       validateAIScreenshots(screenshots);
     } catch (error) {
       return res.status(400).json({ code: 'validation', error: error.message });
@@ -657,7 +696,9 @@ app.use((error, req, res, next) => {
   if (!oversized && error.type !== 'entity.parse.failed')
     return res.status(500).json({ code: 'server_error', error: 'Сервер тимчасово недоступний. Спробуйте пізніше.' });
   res.status(oversized ? 413 : 400).json({ code: oversized ? 'payload_too_large' : 'invalid_json',
-    error: oversized ? 'Забагато даних у запиті. Зменште кількість скріншотів.' : 'Не вдалося прочитати дані запиту.' });
+    error: oversized ? (req.path === '/api/aso'
+      ? 'Забагато даних у запиті. Збережіть введені дані й оновіть сторінку або додайте менше скріншотів. AI-запит не надсилався.'
+      : 'Забагато даних у запиті. Скоротіть текст.') : 'Не вдалося прочитати дані запиту.' });
 });
 
 // Запускаємо сервер лише при прямому виклику — щоб тести могли підключити модуль

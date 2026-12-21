@@ -1,8 +1,10 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const http = require('node:http');
 const express = require('express');
 const { app } = require('../server');
 const { createAiRequest } = require('../lib/ai-request');
+const { LIMITS } = require('../public/js/ai-screenshots');
 const cleanText = Array.from({ length: 80 }, (_, i) => i === 0 ? 'Demo' : `detail${i}`).join(' ');
 const spamText = 'orchard '.repeat(8) + cleanText;
 const draft = { excluded_names: [], short_description: 'Demo: Explore.', full_description: cleanText };
@@ -267,15 +269,54 @@ test('ASO rejects too many original and detail images together before invoking A
   assert.equal(calls, 0);
 });
 
+test('ASO bounds text fields before reviewing names or invoking AI', async t => {
+  let calls = 0;
+  const post = await fixture(t, async () => { calls++; return JSON.stringify(draft); });
+  for (const fields of [{ appName: 'a'.repeat(81) }, { category: 'b'.repeat(1025) },
+    { description: 'c'.repeat(128 * 1024 + 1) }, { description: ['invalid'] }]) {
+    assert.equal((await post('/api/aso', { ...body, ...fields })).status, 400);
+  }
+  assert.equal(calls, 0);
+});
+
 test('ASO rejects a JSON request over its byte budget before invoking AI', async t => {
   let calls = 0;
   const post = await fixture(t, async () => { calls++; return JSON.stringify(draft); });
-  // UTF-8 byte size exceeds 64 MiB while character count stays well below it.
-  const { status, data } = await post('/api/aso', { ...body, padding: 'é'.repeat(32 * 1024 * 1024) });
-  assert.equal(status, 400);
-  assert.equal(data.code, 'validation');
+  // UTF-8 byte size exceeds the limit while the character count stays below it.
+  const { status, data } = await post('/api/aso', { ...body, padding: 'é'.repeat(LIMITS.requestBytes / 2) });
+  assert.equal(status, 413);
+  assert.equal(data.code, 'payload_too_large');
+  assert.match(data.error, /AI-запит не надсилався/);
   assert.equal(calls, 0);
+  assert.equal((await post('/api/aso', {})).status, 400);
 });
+
+for (const length of [LIMITS.requestBytes - 1, undefined]) {
+  test(`ASO reserves space before parsing a ${length ? 'large' : 'chunked'} upload and releases it on disconnect`, async t => {
+    const server = await new Promise(resolve => {
+      const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+    });
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const url = base + '/api/aso';
+    const headers = { 'Content-Type': 'application/json' };
+    const started = new Promise(resolve => server.once('request', (req, res) => resolve(res)));
+    const upload = http.request(url, { method: 'POST',
+      headers: length ? { ...headers, 'Content-Length': length } : headers });
+    upload.on('error', () => {}); // Expected socket reset when aborting the partial upload.
+    upload.write('{');
+    const first = await started;
+    const closed = new Promise(resolve => first.once('close', resolve));
+    const send = () => fetch(url, { method: 'POST', headers, body: '{}' });
+    const busy = await send();
+    assert.equal(busy.status, 429);
+    assert.equal((await busy.json()).code, 'busy');
+    assert.equal((await fetch(base + '/api/health')).status, 200);
+    upload.destroy();
+    await closed;
+    assert.equal((await send()).status, 400);
+  });
+}
 
 test('real deadline returns JSON even when a provider ignores cancellation', async t => {
   const demo = express(); demo.use(express.json());

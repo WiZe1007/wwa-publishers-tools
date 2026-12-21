@@ -12,8 +12,9 @@
     maxEdge: 2576, maxTokens: 4784, maxOriginals: 40, maxDetails: 4,
     maxImages: 100, maxTotalTokens: 200000,
     maxImageBase64Bytes: 8 * 1024 * 1024,
-    maxTotalBase64Bytes: 60 * 1024 * 1024,
-    requestBytes: 64 * 1024 * 1024,
+    // Budget AI copies for the 512 MiB server. The ZIP uses the original files.
+    maxTotalBase64Bytes: 16 * 1024 * 1024,
+    requestBytes: 17 * 1024 * 1024,
     maxSourcePixels: 64000000
   });
   const TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -139,7 +140,7 @@
         context.fillRect(0, 0, canvas.width, canvas.height);
         context.restore();
         mediaType = 'image/jpeg';
-        for (const quality of [0.94, 0.9]) {
+        for (const quality of [0.94, 0.9, 0.85, 0.8]) {
           data = dataFromCanvas(canvas, mediaType, quality);
           if (data.length <= byteBudget) break;
         }
