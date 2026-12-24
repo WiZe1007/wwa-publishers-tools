@@ -542,3 +542,149 @@ test('new exclusions from a rewrite are applied to unchanged fields and fallback
   assert.equal(data.code, 'brand_conflict');
   assert.equal(data.shortDescription, undefined);
 });
+
+const maxBody = { ...body, tone: 'aso_pro_max' };
+const maxFull = 'A steady breeze carries you in Demo.\n\n🪁 Follow the wind\nWatch the ribbon change direction.\n\nTake your first flight.';
+
+test('ASO Pro Max uses its own benefit-led prompt and exempts only the supplied title', async t => {
+  const post = await fixture(t, async (content, options) => {
+    assert.match(options.system, /third-party trademarks/);
+    assert.match(options.system, /No social casino/);
+    assert.match(options.system, /Never disguise/);
+    const prompt = content.at(-1).text;
+    assert.match(prompt, /ASO Pro Max/);
+    assert.match(prompt, /one relevant emoji/);
+    assert.match(prompt, /benefit-led/);
+    assert.match(prompt, /under 12 words/);
+    assert.doesNotMatch(prompt, /МАКСИМАЛЬНА БЛИЗЬКІСТЬ|ОБОВ'ЯЗКОВЕ УТОЧНЕННЯ|GAME FEATURES|GOOD TO KNOW/);
+    return JSON.stringify({
+      excluded_names: ['Sky Run'],
+      short_description: 'Tower Rush 2: Time the drop.',
+      full_description: '<b>The platform slides left.</b>\n\n🎯 Time the drop\nA tap sets your next block in Tower Rush 2.'
+    });
+  });
+  const { status, data } = await post('/api/aso', { ...maxBody, appName: 'Tower Rush 2' });
+  assert.equal(status, 200);
+  assert.equal(data.usage.calls, 1);
+  assert.equal(data.fullDescription, 'The platform slides left.\n\n🎯 Time the drop\nA tap sets your next block in Tower Rush 2.');
+  assert.deepEqual(data.excludedNames, ['Sky Run']);
+});
+
+test('ASO Pro Max repairs only the short line if the restricted term is there', async t => {
+  let calls = 0;
+  const post = await fixture(t, async (content, options) => {
+    if (++calls === 1) return JSON.stringify({ ...draft, short_description: 'Demo: Get free SPINS!', full_description: maxFull });
+    assert.match(options.system, /ASO Pro Max/);
+    assert.match(content[0].text, /benefit-led/);
+    assert.deepEqual(options.schema.required, ['excluded_names', 'short_description']);
+    return JSON.stringify({ excluded_names: [], short_description: 'Demo: Trace a trail.' });
+  });
+  const { status, data } = await post('/api/aso', maxBody);
+  assert.equal(status, 200);
+  assert.equal(data.usage.calls, 2);
+  assert.equal(data.shortDescription, 'Demo: Trace a trail.');
+  assert.equal(data.fullDescription, maxFull);
+});
+
+for (const phrase of [
+  'The social-casino experience.', 'No real money.', 'No real-world value.', 'Virtual rewards only.',
+  'Every reward is a jack<b>pot</b>.', 'No GAMBLING or cash-outs.', 'Rоulette and poker.',
+  'Hit the s.l.o.t.s.', 'The next b&#101;t.', 'SweetBonanza.', 'Ice Fishing.', 'Visit Demo.',
+  'Game features\nCollect stars.', 'A virtual stake starts each round.', 'For ages 18+.', 'No real currency.',
+  'All coins are virtual and have no value outside the app.', 'Each prize is virtual.', 'For entertainment purposes only.'
+]) {
+  test('ASO Pro Max rejects both drafts without leaking the listing: ' + phrase, async t => {
+    let calls = 0;
+    const post = await fixture(t, async () => {
+      calls++;
+      return JSON.stringify({ ...draft, full_description: 'Demo.\n\n🎯 Set a goal\n' + phrase });
+    });
+    const { status, data } = await post('/api/aso', maxBody);
+    assert.equal(status, 422);
+    assert.equal(calls, 2);
+    assert.equal(data.code, 'style_conflict');
+    assert.equal(data.shortDescription, undefined);
+    assert.equal(data.fullDescription, undefined);
+  });
+}
+
+test('ASO Pro Max rewrites sentences copied verbatim from the developer and keeps legitimate words', async t => {
+  const description = 'A blue kite in Demo crosses the sky above the window.';
+  const rewritten = 'A better view opens in Demo.\n\n🪁 Look through the window\nTrack your kite.';
+  let calls = 0;
+  const post = await fixture(t, async content => {
+    if (++calls === 1) return JSON.stringify({ ...draft, full_description: '🪁 Lift off\n' + description });
+    assert.match(content[0].text, /Rewrite copied sentences/);
+    return JSON.stringify({ excluded_names: [], full_description: rewritten });
+  });
+  const { data, status } = await post('/api/aso', { ...maxBody, description });
+  assert.equal(status, 200);
+  assert.equal(data.usage.calls, 2);
+  assert.equal(data.fullDescription, rewritten);
+});
+
+test('ASO Pro Max corrects missing benefit blocks and keeps emoji out of the short line', async t => {
+  let calls = 0;
+  const post = await fixture(t, async content => {
+    if (++calls === 1) return JSON.stringify({ ...draft, short_description: 'Demo: 🪁 Follow the wind.' });
+    assert.match(content[0].text, /Remove emoji from the short description/);
+    assert.match(content[0].text, /Use distinct benefit blocks/);
+    assert.match(content[0].text, /Aim for 1400 characters/);
+    return JSON.stringify({ ...draft, full_description: maxFull });
+  });
+  const { status, data } = await post('/api/aso', maxBody);
+  assert.equal(status, 200);
+  assert.equal(data.usage.calls, 2);
+  assert.equal(data.fullDescription, maxFull);
+  assert.equal(data.shortDescription, draft.short_description);
+});
+
+test('ASO Pro Max never adds a money disclaimer during a repetition repair', async t => {
+  let calls = 0;
+  const post = await fixture(t, async () => JSON.stringify(++calls === 1
+    ? { ...draft, full_description: '🎯 Aim high\n' + spamText }
+    : { excluded_names: [], full_description: 'Demo.\n🎯 Aim high\nAll points and rewards are virtual.' }));
+  const { data, status } = await post('/api/aso', maxBody);
+  assert.equal(status, 200);
+  assert.equal(data.fullDescription, '🎯 Aim high\n' + spamText);
+  assert.match(data.warning, /ASO Pro Max/);
+});
+
+test('ASO Pro Max manual repairs remove template copy while protecting the verbatim title and AI exclusions', async t => {
+  const post = await fixture(t, async (content, options) => {
+    assert.match(options.system, /ASO Pro Max/);
+    assert.match(content[0].text, /Sky Run/);
+    assert.doesNotMatch(content[0].text, /Preserve meaning, facts, structure/);
+    return JSON.stringify({ excluded_names: [], full_description: '💎 Look closer\nA red stone lights up in Gems Fortune.' });
+  });
+  const { data, status } = await post('/api/fix-spam', {
+    tone: maxBody.tone, appName: 'Gems Fortune', excludedNames: ['Sky Run'],
+    text: '<b>Gems Fortune.</b>\n💎 Look closer\nA red stone lights up. No cashouts.'
+  });
+  assert.equal(status, 200);
+  assert.equal(data.fixAttempts, 1);
+  assert.equal(data.fullDescription, '💎 Look closer\nA red stone lights up in Gems Fortune.');
+  assert.deepEqual(data.excludedNames, ['Sky Run']);
+});
+
+test('ASO Pro Max can decline incompatible source material without producing a misleading listing', async t => {
+  const post = await fixture(t, async () => JSON.stringify({ ...draft, short_description: '', full_description: '' }));
+  const { data, status } = await post('/api/aso', maxBody);
+  assert.equal(status, 422);
+  assert.equal(data.code, 'style_conflict');
+  assert.equal(data.fullDescription, undefined);
+});
+
+test('ASO Pro Max filters do not modify the original ASO Pro or TikTok styles', async t => {
+  const full = 'Demo is a social casino experience. No real money.';
+  const post = await fixture(t, async (content, options) => {
+    assert.doesNotMatch(options.system, /ASO Pro Max/);
+    return JSON.stringify({ ...draft, full_description: full });
+  });
+  for (const tone of ['aso_pro', 'tiktok_aso_max']) {
+    const { status, data } = await post('/api/aso', { ...body, tone });
+    assert.equal(status, 200);
+    assert.equal(data.usage.calls, 1);
+    assert.equal(data.fullDescription, full);
+  }
+});

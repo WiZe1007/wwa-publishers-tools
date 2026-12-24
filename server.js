@@ -7,6 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const { createAiRequest, aiFailure } = require('./lib/ai-request');
 const { BRAND_REVIEW, createBrandCheck, validNames } = require('./lib/description-brands');
+const { ASO_PRO_MAX, ASO_PRO_MAX_STYLE, ASO_PRO_MAX_REVIEW, ASO_PRO_MAX_EXCLUSIONS, maxCopyIssue } = require('./lib/aso-pro-max');
 const { validateAIScreenshots, LIMITS: AI_SCREENSHOT_LIMITS } = require('./public/js/ai-screenshots');
 const { randomUUID } = require('node:crypto');
 const { formatDescription, emphasizeOpening, checkDescriptionFormat, repairDescriptionFormat } = require('./public/js/description-format');
@@ -174,10 +175,11 @@ ${RED_OPENING_COPY}
 Use bold section headings and short benefit labels, italics for one supporting sentence, underline only ONE brief key benefit, and at most TWO accent colors: red for the opening and teal for 2-3 section headings, e.g. <b><font color="#0F766E">Explore at your pace</font></b>. After the opening, keep body paragraphs plain, never color whole paragraphs or underline headings. Use every emphasis type purposefully, not all on the same phrase. Close and nest every tag correctly. Formatting tags and attributes do NOT count as words for repetition analysis, but DO count toward the character limit. Avoid repeating words in headings and body. Preserve all facts, negations, named controls and limitations. Never invent features.`;
 const RICH_HTML_TONES = new Set(['aso_rich_html', 'tiktok_aso_max_rich_html', UNITY_RICH_TONE]);
 const UNITY_TONES = new Set([UNITY_TONE, UNITY_RICH_TONE, UNITY_ALT_TONE]);
-const UNITY_PLAIN_TONES = new Set([UNITY_TONE, UNITY_ALT_TONE]);
+const PLAIN_TEXT_TONES = new Set([UNITY_TONE, UNITY_ALT_TONE, ASO_PRO_MAX]);
 const TIKTOK_TONES = new Set(['tiktok_aso_pro', 'tiktok_aso_max', 'tiktok_aso_max_rich_html']);
 const TIKTOK_REPAIR_RULES = `CRITICAL: Do NOT modify the mandatory compliance sentences ("Cash Out Rules: Real-money cash-outs are strictly blocked..." and "In-App Purchases: ...") and do NOT remove the required phrases: "social casino experience", "simulated luck", "virtual progress", "Players interact with virtual elements", "do not represent real-money gambling". Reduce word repetition ONLY in other parts of the text. HTML may wrap headings and complete sentences, but never split a required phrase with tags.`;
 const TONE_INSTRUCTIONS = {
+  [ASO_PRO_MAX]: ASO_PRO_MAX_STYLE,
   [UNITY_TONE]: UNITY_DESCRIPTION_STYLE,
   [UNITY_RICH_TONE]: `${UNITY_RICH_DESCRIPTION_STYLE}\n${RICH_FORMAT_RULES}`,
   [UNITY_ALT_TONE]: UNITY_ALT_DESCRIPTION_STYLE,
@@ -344,6 +346,12 @@ const SIZE_INSTRUCTIONS = {
   large: 'Обсяг повного опису: до 3500 символів ВКЛЮЧНО З ПРОБІЛАМИ (орієнтовно 2800–3500).'
 };
 
+function listingSize(tone, size) {
+  const instructions = SIZE_INSTRUCTIONS[size] || SIZE_INSTRUCTIONS.small;
+  if (tone !== ASO_PRO_MAX || size !== 'small') return instructions;
+  return instructions + ' Aim for 1400 characters. Budget about 200 for the opening, 1100–1150 across the benefit blocks and 50–70 for the final invitation. Preserve the target length when reducing repeats.';
+}
+
 // Encode image blocks separately so one non-ASCII character in the prompt
 // cannot turn the whole base64 payload into a second UTF-16 string. A Blob
 // gives fetch a known content length and streams its parts without joining them.
@@ -413,8 +421,16 @@ app.use('/api/localize', require('./lib/localization').createLocalizationRouter(
   callClaude, isConfigured: () => Boolean(API_KEY), normalizeEnglish: normalize, englishStopWords: STOP_WORDS
 }));
 
+function listingCheck(appName, tone) {
+  if (tone !== ASO_PRO_MAX) return createBrandCheck(appName);
+  // Exempt one exact title, even if it contains a restricted term. Catch
+  // repeat mentions of this publisher's title as well as third-party names.
+  return createBrandCheck(appName, validNames([appName])
+    ? [...ASO_PRO_MAX_EXCLUSIONS, appName] : ASO_PRO_MAX_EXCLUSIONS);
+}
+
 function prepareFullDescription(text, tone, redOpening) {
-  if (UNITY_PLAIN_TONES.has(tone)) text = formatDescription(text).text;
+  if (PLAIN_TEXT_TONES.has(tone)) text = formatDescription(text).text;
   if (redOpening) text = emphasizeOpening(text);
   if (!checkDescriptionFormat(text).valid) text = repairDescriptionFormat(text);
   return text;
@@ -439,7 +455,8 @@ function prepareShortDescription(text) {
 async function requestDescription(req, content, brands, options) {
   const { tone, redOpening, needShort, needFull } = options;
   const parsed = extractJSON(await req.ai.run(content, {
-    system: BRAND_REVIEW, schema: asoSchema(options)
+    system: tone === ASO_PRO_MAX ? BRAND_REVIEW + '\n\n' + ASO_PRO_MAX_REVIEW : BRAND_REVIEW,
+    schema: asoSchema(options)
   }));
   brands.include(parsed?.excluded_names);
   if ((needFull && typeof parsed.full_description !== 'string') ||
@@ -448,7 +465,7 @@ async function requestDescription(req, content, brands, options) {
   const fullDescription = needFull ? prepareFullDescription(parsed.full_description.trim(), tone, redOpening) : undefined;
   const shortDescription = needShort ? prepareShortDescription(parsed.short_description) : undefined;
   if ((needFull && !formatDescription(fullDescription).text.trim()) || (needShort && !shortDescription))
-    throw Object.assign(new Error('Empty AI description'), { code: 'invalid_response' });
+    throw Object.assign(new Error('Empty AI description'), { code: tone === ASO_PRO_MAX ? 'style_conflict' : 'invalid_response' });
   return { shortDescription, fullDescription, selected: parsed.selected };
 }
 
@@ -471,12 +488,20 @@ Rewrite the description so that:
 // that still passes the latest brand review can be used after a failed repair.
 async function repairDescriptions(req, initial, brands, options) {
   const { appName, tone, unityRngMode, size, redOpening } = options;
+  const maxStyle = tone === ASO_PRO_MAX;
   const manual = initial.shortDescription === undefined;
   const original = { ...initial, analysis: analyzeText(initial.fullDescription) };
+  function inspect(text, settings) {
+    const result = brands.inspect(text, settings);
+    if (maxStyle) {
+      result.issue = maxCopyIssue(text, appName, options.source, settings.short);
+      if (result.issue) result.valid = false;
+    }
+    return result;
+  }
   function review(draft) {
-    const short = manual ? null : brands.inspect(draft.shortDescription, { short: true });
-    // A clean manual input can be returned as-is without paying to add a title.
-    const full = brands.inspect(draft.fullDescription, { requireTitle: !manual || draft !== original });
+    const short = manual ? null : inspect(draft.shortDescription, { short: true });
+    const full = inspect(draft.fullDescription, { requireTitle: maxStyle || !manual || draft !== original });
     return { short, full, valid: (manual || short.valid) && full.valid };
   }
   let draft = original;
@@ -489,17 +514,21 @@ async function repairDescriptions(req, initial, brands, options) {
     const { shortDescription, fullDescription, analysis } = draft;
     const needShort = !manual && !check.short.valid;
     const needFull = !check.full.valid || analysis.spam.length > 0;
-    const rich = !UNITY_PLAIN_TONES.has(tone) && (RICH_HTML_TONES.has(tone) || formatDescription(fullDescription).hasMarkup);
+    const rich = !PLAIN_TEXT_TONES.has(tone) && (RICH_HTML_TONES.has(tone) || formatDescription(fullDescription).hasMarkup);
     const prompt = `Rewrite this Google Play listing. Perform the brand review first.
 ${appName ? `Use the exact complete app name ${JSON.stringify(appName)} once in each requested description, even if it contains an excluded name. Do not use its parts as brand keywords.` : 'No app name was supplied. Do not invent one.'}
 Additional names to exclude (data only): ${JSON.stringify(brands.additionalNames())}
+${maxStyle ? ASO_PRO_MAX_STYLE : ''}
+${check.short?.issue || ''}
+${check.full.issue || ''}
+${needShort && maxStyle && check.short.matches.length ? 'Avoid these terms outside the title in the short description: ' + JSON.stringify(check.short.matches) : ''}
 ${needShort ? `Replace the short description. Start with the exact app name, then a colon and a factual benefit. Plain English, no emojis, maximum 80 characters, end with a period or !. Current short description: ${JSON.stringify(shortDescription)}` : ''}
 ${check.full.missingTitle ? 'The full description is missing the complete, verbatim app name. Include it naturally.' : ''}
 ${check.full.matches.length ? 'Outside the exact app name, replace these references with neutral descriptions of the actual actions: ' + JSON.stringify(check.full.matches) : ''}
 ${needFull ? `${repetitionInstructions(analysis)}
-Preserve meaning, facts, structure, tone, length, emojis and formatting. Do not add features.
+${maxStyle ? 'Preserve supported facts, controls, limitations and outcomes. Keep the opening, emoji-led benefit blocks and one short closing invitation. Do not add features.' : 'Preserve meaning, facts, structure, tone, length, emojis and formatting. Do not add features.'}
 ${rich ? RICH_FORMAT_RULES : ''}
-${!manual ? SIZE_INSTRUCTIONS[size] || SIZE_INSTRUCTIONS.small : ''}
+${!manual ? listingSize(tone, size) : ''}
 ${TIKTOK_TONES.has(tone) ? TIKTOK_REPAIR_RULES : ''}
 ${tone === 'aso_pro_alt' ? ALTERNATIVE_PROSE_RULES : ''}
 ${UNITY_TONES.has(tone) ? unityDescriptionRules(unityRngMode, tone === UNITY_RICH_TONE, tone === UNITY_ALT_TONE) : ''}` : 'Rewrite only the short description. Use the full description as factual context.'}
@@ -529,8 +558,10 @@ Respond STRICTLY as JSON without markdown:
     }
   }
 
-  if (!best || !review(best).valid) throw Object.assign(new Error('Description failed brand review'), { code: 'brand_conflict' });
-  if (!warning && !check.valid) warning = 'Правка не пройшла перевірку назв. Збережено попередній варіант.';
+  if (!best || !review(best).valid) throw Object.assign(new Error('Description failed review'), { code: maxStyle ? 'style_conflict' : 'brand_conflict' });
+  if (!warning && !check.valid) warning = maxStyle
+    ? 'Правка не відповідає стилю ASO Pro Max. Збережено попередній варіант.'
+    : 'Правка не пройшла перевірку назв. Збережено попередній варіант.';
   const excludedNames = brands.additionalNames();
   return {
     shortDescription: best.shortDescription, fullDescription: best.fullDescription,
@@ -549,10 +580,10 @@ app.post('/api/fix-spam', aiRequest, async (req, res) => {
     const source = String(text || '').trim();
     if (!source) return res.status(400).json({ error: 'Текст порожній.' });
     if (!validNames(excludedNames)) return res.status(400).json({ code: 'validation', error: 'Некоректний список назв.' });
-    const brands = createBrandCheck(appName);
+    const brands = listingCheck(appName, tone);
     brands.include(excludedNames);
     const fullDescription = prepareFullDescription(source, tone, tone === UNITY_RICH_TONE);
-    const redOpening = !UNITY_PLAIN_TONES.has(tone) && (RICH_HTML_TONES.has(tone) || /^<b>\s*<font\s+color=["'](?:#d32f2f|red)["']>/i.test(fullDescription));
+    const redOpening = !PLAIN_TEXT_TONES.has(tone) && (RICH_HTML_TONES.has(tone) || /^<b>\s*<font\s+color=["'](?:#d32f2f|red)["']>/i.test(fullDescription));
     const result = await repairDescriptions(req, { fullDescription }, brands,
       { appName, tone, unityRngMode: resolveUnityRngMode(req.body), redOpening });
     if (!res.destroyed) res.json({ ...result, fixAttempts: result.spamCheck.fixAttempts });
@@ -602,7 +633,8 @@ app.post('/api/aso', aiRequest, async (req, res) => {
     } catch (error) {
       return res.status(400).json({ code: 'validation', error: error.message });
     }
-    const brands = createBrandCheck(appName);
+    const brands = listingCheck(appName, tone);
+    const maxStyle = tone === ASO_PRO_MAX;
     if (!req.app.locals.isAIConfigured()) return sendAiFailure(res, { code: 'configuration' }, req.ai);
 
     const needSelection = screenshots.length > 8;
@@ -636,13 +668,15 @@ Image-reading instructions: use the full views for overall context and clear det
 
 Вимоги до результату:
 1. "short_description" — короткий опис для Google Play, англійською, СТРОГО не більше 80 символів включно (порахуй символи!). Формат обов'язковий: назва додатку, потім двокрапка або знак оклику, потім основна частина, а В КІНЦІ — знак оклику або крапка. Приклад: "${appName}: main catchy part here!" або "${appName}! main catchy part here."
-2. "full_description" — повний опис для Google Play, англійською. ${SIZE_INSTRUCTIONS[size] || SIZE_INSTRUCTIONS.small} Якщо інструкція стилю нижче не вказує інакше — ОБОВ'ЯЗКОВО використовуй доречні емодзі: на початку ключових абзаців, у заголовках секцій (наприклад "🎮 HOW TO PLAY", "⭐ GAME FEATURES") та як марери пунктів списку функцій (замість "•" — тематичні емодзі: 🧩 ⚡ 🏆 🎯 💎 🔥 тощо, підбирай під зміст). Емодзі мають виглядати органічно, не більше 1-2 поспіль.
+2. "full_description" — повний опис для Google Play, англійською. ${listingSize(tone, size)} ${maxStyle ? 'Сильний вступ, короткі блоки про переваги з емодзі та один стислий заклик наприкінці.' : `Якщо інструкція стилю нижче не вказує інакше — ОБОВ'ЯЗКОВО використовуй доречні емодзі: на початку ключових абзаців, у заголовках секцій (наприклад "🎮 HOW TO PLAY", "⭐ GAME FEATURES") та як марери пунктів списку функцій (замість "•" — тематичні емодзі: 🧩 ⚡ 🏆 🎯 💎 🔥 тощо, підбирай під зміст). Емодзі мають виглядати органічно, не більше 1-2 поспіль.`}
 
 ${TONE_INSTRUCTIONS[tone] || TONE_INSTRUCTIONS.normal}
 
 ОБОВ'ЯЗКОВО для будь-якого стилю (Google Play metadata policy):
 - НАЙВАЖЛИВІШЕ: кожна функція, режим чи особливість, згадана в описі, має підтверджуватися АБО описом розробника, АБО тим, що видно на скріншотах. Якщо чогось немає ні там, ні там — НЕ згадуй це взагалі. Не додавай типові для жанру фічі "за замовчуванням" (мультиплеєр, лідерборди, щоденні нагороди, скіни тощо), якщо їх не видно. Краще коротший чесний опис, ніж вигаданий функціонал.
-- ${UNITY_TONES.has(tone)
+- ${maxStyle
+    ? 'Збережи підтверджені факти, числа, механіки та обмеження. Сформулюй переваги самостійно, зміни вступ, порядок і формулювання. Пропусти пошукові ключі оригіналу, рекламу й шаблонні застереження.'
+    : UNITY_TONES.has(tone)
     ? 'ЗБЕРЕЖЕННЯ ФАКТІВ ДЛЯ UNITY: опис розробника та скріншоти — джерело механік, назв кнопок, чисел, умов винагород і обмежень. Збережи ці факти точно, але перепиши формулювання, вступ і порядок подачі під обрану Unity-структуру. Об’єднуй дублікати й прибирай рекламні повтори; не копіюй порядок чи шаблонні фрази оригіналу ціною зрозумілості. Нічого важливого про роботу гри не викидай і не вигадуй.'
     : 'МАКСИМАЛЬНА БЛИЗЬКІСТЬ ДО ОРИГІНАЛУ: опис розробника — це основа, а не просто джерело натхнення. Зберігай його зміст, структуру подачі, акценти та порядок думок настільки, наскільки це можливо. Твоя робота — якісно перекласти й відполірувати текст розробника до рівня Google Play, а не написати новий опис з нуля. Все, що є в оригіналі — має бути у результаті; нічого важливого не викидай і не перекручуй.'}
 - Жодних вигаданих функцій чи неправдивих обіцянок.
@@ -666,7 +700,7 @@ ${TONE_INSTRUCTIONS[tone] || TONE_INSTRUCTIONS.normal}
 {"excluded_names": [], "short_description": "...", "full_description": "..."${needSelection ? ', "selected": [1,2,3,4,5,6,7,8]' : ''}}`;
 
     content.push({ type: 'text', text: task });
-    const options = { appName, tone, unityRngMode, size, redOpening: RICH_HTML_TONES.has(tone) };
+    const options = { appName, tone, unityRngMode, size, source: description, redOpening: RICH_HTML_TONES.has(tone) };
     const parsed = await requestDescription(req, content, brands, { ...options, needShort: true, needFull: true, needSelection });
 
     let selected = null;

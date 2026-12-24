@@ -109,7 +109,7 @@ describe('Токенізація', () => {
 describe('Стилі та обсяги опису', () => {
   const EXPECTED_TONES = [
     'normal', 'normal_plus', 'semi', 'aggressive',
-    'aso_pro', 'aso_pro_alt', 'tiktok_aso_pro', 'tiktok_aso_max', 'aso_rich_html', 'tiktok_aso_max_rich_html'
+    'aso_pro', 'aso_pro_max', 'aso_pro_alt', 'tiktok_aso_pro', 'tiktok_aso_max', 'aso_rich_html', 'tiktok_aso_max_rich_html'
   ];
 
   test('усі стилі мають інструкції', () => {

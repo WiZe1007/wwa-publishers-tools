@@ -261,7 +261,7 @@ for (const toneChoice of ['tiktok_aso_unity', 'tiktok_aso_unity_rich_html', 'aso
     });
   }
 }
-for (const toneChoice of ['normal', 'normal_plus', 'semi', 'aggressive', 'aso_pro', 'aso_pro_alt',
+for (const toneChoice of ['normal', 'normal_plus', 'semi', 'aggressive', 'aso_pro', 'aso_pro_max', 'aso_pro_alt',
   'tiktok_aso_pro', 'tiktok_aso_max', 'tiktok_aso_max_rich_html', 'aso_rich_html']) {
   test(`${toneChoice} hides and isolates a saved RNG certification choice`, async () => {
     const requests = [];
@@ -275,6 +275,7 @@ for (const toneChoice of ['normal', 'normal_plus', 'semi', 'aggressive', 'aso_pr
     assert.equal($('unityOptions').hidden, true);
     await $('genBtn').onclick();
     await $('fixSpamBtn').onclick();
+    assert.equal($('descriptionPreviewPanel').hidden, !toneChoice.endsWith('_rich_html'));
     assert.deepEqual(requests.map(({ url, body }) => [url, body.tone]), [
       ['/api/aso', toneChoice], ['/api/fix-spam', toneChoice]
     ]);
