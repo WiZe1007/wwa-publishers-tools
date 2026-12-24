@@ -623,6 +623,24 @@ test('ASO Pro Max rewrites sentences copied verbatim from the developer and keep
   assert.equal(data.fullDescription, rewritten);
 });
 
+test('ASO Pro Max rewrites an overlong line instead of clipping its final words', async t => {
+  const long = 'Demo: guide a paper lantern through narrow stone arches and beat your highest score!';
+  assert.ok(long.length > 80);
+  let calls = 0;
+  const post = await fixture(t, async (content, options) => {
+    if (++calls === 1) return JSON.stringify({ ...draft, short_description: long, full_description: maxFull });
+    assert.ok(content[0].text.includes(long));
+    assert.match(content[0].text, /Drop secondary benefits/);
+    assert.deepEqual(options.schema.required, ['excluded_names', 'short_description']);
+    return JSON.stringify({ excluded_names: [], short_description: 'Demo: Guide a paper lantern through stone arches!' });
+  });
+  const { status, data } = await post('/api/aso', maxBody);
+  assert.equal(status, 200);
+  assert.equal(data.usage.calls, 2);
+  assert.equal(data.shortDescription, 'Demo: Guide a paper lantern through stone arches!');
+  assert.equal(data.fullDescription, maxFull);
+});
+
 test('ASO Pro Max corrects missing benefit blocks and keeps emoji out of the short line', async t => {
   let calls = 0;
   const post = await fixture(t, async content => {

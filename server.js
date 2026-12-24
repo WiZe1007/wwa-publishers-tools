@@ -436,8 +436,11 @@ function prepareFullDescription(text, tone, redOpening) {
   return text;
 }
 
-function prepareShortDescription(text) {
+function prepareShortDescription(text, tone) {
   let shortDescription = formatDescription(text).text.trim();
+  // Max reviews the entire line and requests a shorter phrase if needed.
+  // Cropping at the last space can leave an unfinished thought.
+  if (tone === ASO_PRO_MAX && shortDescription.length >= 80) return shortDescription;
   if (shortDescription.length > 80) {
     shortDescription = shortDescription.slice(0, 80);
     const cut = shortDescription.lastIndexOf(' ');
@@ -463,7 +466,7 @@ async function requestDescription(req, content, brands, options) {
       (needShort && typeof parsed.short_description !== 'string'))
     throw Object.assign(new Error('Invalid AI response'), { code: 'invalid_response' });
   const fullDescription = needFull ? prepareFullDescription(parsed.full_description.trim(), tone, redOpening) : undefined;
-  const shortDescription = needShort ? prepareShortDescription(parsed.short_description) : undefined;
+  const shortDescription = needShort ? prepareShortDescription(parsed.short_description, tone) : undefined;
   if ((needFull && !formatDescription(fullDescription).text.trim()) || (needShort && !shortDescription))
     throw Object.assign(new Error('Empty AI description'), { code: tone === ASO_PRO_MAX ? 'style_conflict' : 'invalid_response' });
   return { shortDescription, fullDescription, selected: parsed.selected };
