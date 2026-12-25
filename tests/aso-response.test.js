@@ -685,6 +685,46 @@ test('ASO Pro Max manual repairs remove template copy while protecting the verba
   assert.deepEqual(data.excludedNames, ['Sky Run']);
 });
 
+test('ASO Pro Max corrects a changed coin amount unit without rewriting the short line', async t => {
+  let calls = 0;
+  const post = await fixture(t, async (content, options) => {
+    if (++calls === 1) return JSON.stringify({ ...draft, full_description: 'Demo.\n🪁 Earn 30 points.' });
+    assert.deepEqual(options.schema.required, ['excluded_names', 'full_description']);
+    assert.match(content[0].text, /Restore the original units for these amounts: 30 coins/);
+    return JSON.stringify({ excluded_names: [], full_description: 'Demo.\n🪁 Earn 30 coins.' });
+  });
+  const { status, data } = await post('/api/aso', { ...maxBody, description: 'Collect 30 coins by flying. See your best score.' });
+  assert.equal(status, 200);
+  assert.equal(data.fullDescription, 'Demo.\n🪁 Earn 30 coins.');
+  assert.equal(data.usage.calls, 2);
+});
+
+test('ASO Pro Max rejects swapped units after two attempts and accepts numbers with both units in the source', async t => {
+  const post = await fixture(t, async () => JSON.stringify({ ...draft, full_description: 'Demo.\n🪁 Earn 30 coins.' }));
+  const wrong = await post('/api/aso', { ...maxBody, description: 'Earn 30 points.' });
+  assert.equal(wrong.status, 422);
+  assert.equal(wrong.data.reason, 'units');
+  assert.equal(wrong.data.fullDescription, undefined);
+  const both = await post('/api/aso', { ...maxBody, description: 'Earn 30 points and 30 coins.' });
+  assert.equal(both.status, 200);
+  assert.equal(both.data.usage.calls, 1);
+});
+
+test('ASO Pro Max cannot trade coins for points to resolve repetitions during a manual edit', async t => {
+  const prompts = [];
+  const post = await fixture(t, async content => {
+    prompts.push(content[0].text);
+    return JSON.stringify({ excluded_names: [], full_description: 'Demo.\n🪁 Earn 30 points.' });
+  });
+  const text = '🪁 Earn 30 coins.\n' + spamText;
+  const { data, status } = await post('/api/fix-spam', { appName: 'Demo', text, tone: maxBody.tone });
+  assert.equal(status, 200);
+  assert.match(prompts[0], /uses of each flagged word/);
+  assert.match(prompts[1], /Restore the original units for these amounts: 30 coins/);
+  assert.equal(data.fullDescription, text);
+  assert.match(data.warning, /ASO Pro Max/);
+});
+
 const emptyMaxDraft = { excluded_names: [], short_description: '', full_description: '' };
 
 test('ASO Pro Max retries the empty 66-character response with original evidence, filters and screenshot selection', async t => {

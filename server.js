@@ -8,7 +8,7 @@ const fs = require('fs');
 const { createAiRequest, aiFailure } = require('./lib/ai-request');
 const { BRAND_REVIEW, createBrandCheck, validNames } = require('./lib/description-brands');
 const { ASO_PRO_MAX, ASO_PRO_MAX_STYLE, ASO_PRO_MAX_REVIEW, ASO_PRO_MAX_DECISION,
-  ASO_PRO_MAX_RETRY, ASO_PRO_MAX_EXCLUSIONS, maxCopyIssue } = require('./lib/aso-pro-max');
+  ASO_PRO_MAX_RETRY, ASO_PRO_MAX_EXCLUSIONS, maxCopyIssue, rewardUnits, rewardUnitIssue } = require('./lib/aso-pro-max');
 const { validateAIScreenshots, LIMITS: AI_SCREENSHOT_LIMITS } = require('./public/js/ai-screenshots');
 const { randomUUID } = require('node:crypto');
 const { formatDescription, emphasizeOpening, checkDescriptionFormat, repairDescriptionFormat } = require('./public/js/description-format');
@@ -481,14 +481,16 @@ async function requestDescription(req, content, brands, options) {
   return { shortDescription, fullDescription, selected: parsed.selected };
 }
 
-function repetitionInstructions(analysis) {
+function repetitionInstructions(analysis, maxStyle) {
   if (!analysis.spam.length) return '';
   const target = analysis.maxAllowed;
   const borderline = analysis.frequency.filter(w => w.count === target).slice(0, 6);
+  const headroom = maxStyle ? `Aim for at most ${Math.max(1, target - 2)} uses of each flagged word across the entire rewrite, including headings. Avoid trading one repeated word for another. Use each new substitute at most twice. Rewrite whole clauses and omit redundant subjects instead. Preserve labels, numbers and units.` : '';
   return `A keyword-spam check found over-used words. The current limit is ${target} uses per keyword. It depends on both word count (${SPAM_DENSITY}% maximum density) and visible length (one use per ${CHARACTERS_PER_USE} characters). Shortening the text can lower the limit. All forms of a word count together: singular + plural + -ing/-ed forms + inside hyphenated words (tap + taps + tapping + tapped + tap-to-win all count as "tap").
 
 Over-used words (MUST be reduced):
 ${analysis.spam.map(s => `- "${s.word}" — used ${s.count} times (${s.density}%), must appear at most ${target} times (remove at least ${s.count - target})`).join('\n')}
+${headroom}
 ${borderline.length ? `\nWords at the limit (avoid adding more uses):\n${borderline.map(w => `- "${w.word}" — used ${w.count} times`).join('\n')}\n` : ''}
 Rewrite the description so that:
 1. Each of these words (counting ALL its forms) appears no more than ${target} times — replace extra occurrences with synonyms or rephrase. Do not simply delete sentences; keep overall length similar.
@@ -502,11 +504,13 @@ async function repairDescriptions(req, initial, brands, options) {
   const { appName, tone, unityRngMode, size, redOpening } = options;
   const maxStyle = tone === ASO_PRO_MAX;
   const manual = initial.shortDescription === undefined;
+  const units = maxStyle && rewardUnits((options.source || initial.fullDescription).replace(appName, ''));
   const original = { ...initial, analysis: analyzeText(initial.fullDescription) };
   function inspect(text, settings) {
     const result = brands.inspect(text, settings);
     if (maxStyle) {
-      result.issue = maxCopyIssue(text, appName, options.source, settings.short);
+      result.unitIssue = rewardUnitIssue(text.replace(appName, ''), units);
+      result.issue = [result.unitIssue, maxCopyIssue(text, appName, options.source, settings.short)].filter(Boolean).join(' ');
       if (result.issue) result.valid = false;
     }
     return result;
@@ -537,7 +541,7 @@ ${needShort && maxStyle && check.short.matches.length ? 'Avoid these terms outsi
 ${needShort ? `Replace the short description. Start with the exact app name, then a colon and a factual benefit. Plain English, no emojis, maximum 80 characters, end with a period or !. Current short description: ${JSON.stringify(shortDescription)}` : ''}
 ${check.full.missingTitle ? 'The full description is missing the complete, verbatim app name. Include it naturally.' : ''}
 ${check.full.matches.length ? 'Outside the exact app name, replace these references with neutral descriptions of the actual actions: ' + JSON.stringify(check.full.matches) : ''}
-${needFull ? `${repetitionInstructions(analysis)}
+${needFull ? `${repetitionInstructions(analysis, maxStyle)}
 ${maxStyle ? 'Preserve supported facts, controls, limitations and outcomes. Keep the opening, emoji-led benefit blocks and one short closing invitation. Do not add features.' : 'Preserve meaning, facts, structure, tone, length, emojis and formatting. Do not add features.'}
 ${rich ? RICH_FORMAT_RULES : ''}
 ${!manual ? listingSize(tone, size) : ''}
@@ -575,7 +579,8 @@ Respond STRICTLY as JSON without markdown:
     if (!maxStyle) throw Object.assign(new Error('Description failed review'), { code: 'brand_conflict' });
     const fields = [check.short, check.full].filter(Boolean);
     const reason = fields.some(field => field.missingTitle) ? 'title'
-      : fields.some(field => field.matches.length) ? 'terms' : 'format';
+      : fields.some(field => field.matches.length) ? 'terms'
+      : fields.some(field => field.unitIssue) ? 'units' : 'format';
     throw Object.assign(new Error('Description failed review'), { code: 'style_conflict', reason });
   }
   if (!warning && !check.valid) warning = maxStyle
