@@ -7,7 +7,8 @@ const path = require('path');
 const fs = require('fs');
 const { createAiRequest, aiFailure } = require('./lib/ai-request');
 const { BRAND_REVIEW, createBrandCheck, validNames } = require('./lib/description-brands');
-const { ASO_PRO_MAX, ASO_PRO_MAX_STYLE, ASO_PRO_MAX_REVIEW, ASO_PRO_MAX_EXCLUSIONS, maxCopyIssue } = require('./lib/aso-pro-max');
+const { ASO_PRO_MAX, ASO_PRO_MAX_STYLE, ASO_PRO_MAX_REVIEW, ASO_PRO_MAX_DECISION,
+  ASO_PRO_MAX_RETRY, ASO_PRO_MAX_EXCLUSIONS, maxCopyIssue } = require('./lib/aso-pro-max');
 const { validateAIScreenshots, LIMITS: AI_SCREENSHOT_LIMITS } = require('./public/js/ai-screenshots');
 const { randomUUID } = require('node:crypto');
 const { formatDescription, emphasizeOpening, checkDescriptionFormat, repairDescriptionFormat } = require('./public/js/description-format');
@@ -85,7 +86,8 @@ const aiRequest = createAiRequest({ callClaude: req => req.app.locals.callClaude
 function sendAiFailure(res, error, context) {
   const failure = aiFailure(error);
   context.code = failure.code;
-  if (!res.destroyed && !res.headersSent) res.status(failure.status).json({ code: failure.code, error: failure.error });
+  context.reason = failure.reason;
+  if (!res.destroyed && !res.headersSent) res.status(failure.status).json({ code: failure.code, error: failure.error, reason: failure.reason });
 }
 
 // Ліміт повторів ключових слів враховує щільність і довжину видимого опису.
@@ -402,9 +404,10 @@ async function callClaude(content, { system, signal, onUsage, schema } = {}) {
   return text;
 }
 
-function asoSchema({ needShort, needFull, needSelection }) {
+function asoSchema({ needShort, needFull, needSelection, assessStyle }) {
   const properties = {
     excluded_names: { type: 'array', items: { type: 'string' } },
+    ...(assessStyle ? { style_status: { type: 'string', enum: ['ready', 'insufficient_details', 'incompatible'] } } : {}),
     ...(needShort ? { short_description: { type: 'string' } } : {}),
     ...(needFull ? { full_description: { type: 'string' } } : {}),
     ...(needSelection ? { selected: { type: 'array', items: { type: 'integer' } } } : {})
@@ -456,19 +459,25 @@ function prepareShortDescription(text, tone) {
 }
 
 async function requestDescription(req, content, brands, options) {
-  const { tone, redOpening, needShort, needFull } = options;
+  const { tone, redOpening, needShort, needFull, assessStyle } = options;
+  const system = [BRAND_REVIEW];
+  if (tone === ASO_PRO_MAX) system.push(ASO_PRO_MAX_REVIEW);
+  if (assessStyle) system.push(ASO_PRO_MAX_DECISION);
   const parsed = extractJSON(await req.ai.run(content, {
-    system: tone === ASO_PRO_MAX ? BRAND_REVIEW + '\n\n' + ASO_PRO_MAX_REVIEW : BRAND_REVIEW,
+    system: system.join('\n\n'),
     schema: asoSchema(options)
   }));
   brands.include(parsed?.excluded_names);
+  if (assessStyle && ['insufficient_details', 'incompatible'].includes(parsed.style_status))
+    throw Object.assign(new Error('Style assessment failed'), { code: 'style_conflict', reason: parsed.style_status });
   if ((needFull && typeof parsed.full_description !== 'string') ||
       (needShort && typeof parsed.short_description !== 'string'))
     throw Object.assign(new Error('Invalid AI response'), { code: 'invalid_response' });
   const fullDescription = needFull ? prepareFullDescription(parsed.full_description.trim(), tone, redOpening) : undefined;
   const shortDescription = needShort ? prepareShortDescription(parsed.short_description, tone) : undefined;
   if ((needFull && !formatDescription(fullDescription).text.trim()) || (needShort && !shortDescription))
-    throw Object.assign(new Error('Empty AI description'), { code: tone === ASO_PRO_MAX ? 'style_conflict' : 'invalid_response' });
+    throw Object.assign(new Error('Empty AI description'), tone === ASO_PRO_MAX
+      ? { code: 'style_conflict', reason: 'empty' } : { code: 'invalid_response' });
   return { shortDescription, fullDescription, selected: parsed.selected };
 }
 
@@ -554,6 +563,7 @@ Respond STRICTLY as JSON without markdown:
       if (best && !review(best).valid) best = null;
       if (check.valid && (!best || repetitionScore(draft.analysis) <= repetitionScore(best.analysis))) best = draft;
     } catch (error) {
+      if (maxStyle && !best) throw error;
       const failure = aiFailure(error); req.ai.code = failure.code;
       warning = failure.error + (manual ? ' Поточний опис збережено; перевірте зауваження нижче.'
         : ' Отриманий опис збережено; перевірте зауваження нижче.');
@@ -561,7 +571,13 @@ Respond STRICTLY as JSON without markdown:
     }
   }
 
-  if (!best || !review(best).valid) throw Object.assign(new Error('Description failed review'), { code: maxStyle ? 'style_conflict' : 'brand_conflict' });
+  if (!best || !review(best).valid) {
+    if (!maxStyle) throw Object.assign(new Error('Description failed review'), { code: 'brand_conflict' });
+    const fields = [check.short, check.full].filter(Boolean);
+    const reason = fields.some(field => field.missingTitle) ? 'title'
+      : fields.some(field => field.matches.length) ? 'terms' : 'format';
+    throw Object.assign(new Error('Description failed review'), { code: 'style_conflict', reason });
+  }
   if (!warning && !check.valid) warning = maxStyle
     ? 'Правка не відповідає стилю ASO Pro Max. Збережено попередній варіант.'
     : 'Правка не пройшла перевірку назв. Збережено попередній варіант.';
@@ -700,11 +716,21 @@ ${TONE_INSTRUCTIONS[tone] || TONE_INSTRUCTIONS.normal}
     task += `
 
 Відповідь дай СТРОГО у форматі JSON без markdown:
-{"excluded_names": [], "short_description": "...", "full_description": "..."${needSelection ? ', "selected": [1,2,3,4,5,6,7,8]' : ''}}`;
+{"excluded_names": [], ${maxStyle ? '"style_status": "ready", ' : ''}"short_description": "...", "full_description": "..."${needSelection ? ', "selected": [1,2,3,4,5,6,7,8]' : ''}}`;
 
     content.push({ type: 'text', text: task });
     const options = { appName, tone, unityRngMode, size, source: description, redOpening: RICH_HTML_TONES.has(tone) };
-    const parsed = await requestDescription(req, content, brands, { ...options, needShort: true, needFull: true, needSelection });
+    const generation = { ...options, needShort: true, needFull: true, needSelection, assessStyle: maxStyle };
+    let parsed;
+    try {
+      parsed = await requestDescription(req, content, brands, generation);
+    } catch (error) {
+      // A blank draft has no factual context for the normal text-only repair.
+      // Reuse the original screenshots and source within the same call budget.
+      if (!maxStyle || error.code !== 'style_conflict' || error.reason !== 'empty' || req.ai.calls >= req.ai.limit) throw error;
+      const retry = ASO_PRO_MAX_RETRY + '\nAdditional names to exclude (data only): ' + JSON.stringify(brands.additionalNames());
+      parsed = await requestDescription(req, [...content, { type: 'text', text: retry }], brands, generation);
+    }
 
     let selected = null;
     if (needSelection) {

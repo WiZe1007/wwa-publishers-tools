@@ -327,6 +327,19 @@ test('ZIP rich result previews safe formatting and copies both original HTML and
   assert.doesNotMatch($('descriptionPreview').innerHTML, /<img/);
   assert.match($('descriptionPreview').innerHTML, /<b>Updated<\/b>/);
 });
+test('ASO Pro Max displays the specific refusal and retains both descriptions', async () => {
+  const { aiFailure } = require('../lib/ai-request');
+  const failure = aiFailure({ code: 'style_conflict', reason: 'insufficient_details' });
+  const $ = await mount(async () => new Response(JSON.stringify(failure), { status: failure.status }),
+    { toneChoice: 'aso_pro_max' });
+  $('toneChoice').onclick();
+  await $('genBtn').onclick();
+  assert.match($('genStatus').textContent, /ASO Pro Max замало даних/);
+  assert.equal($('shortDesc').value, 'Previous short.');
+  assert.equal($('fullDesc').value, 'Previous full description.');
+  assert.equal($('genBtn').disabled, false);
+});
+
 test('ZIP keeps a valid partial result and displays the server warning', async () => {
   const $ = await mount(async () => new Response(JSON.stringify({ shortDescription: 'Demo: Choose tasks.', fullDescription: 'Choose tasks. Track progress.',
     warning: 'AI не встиг відповісти. Отриманий опис збережено.',

@@ -685,12 +685,88 @@ test('ASO Pro Max manual repairs remove template copy while protecting the verba
   assert.deepEqual(data.excludedNames, ['Sky Run']);
 });
 
-test('ASO Pro Max can decline incompatible source material without producing a misleading listing', async t => {
-  const post = await fixture(t, async () => JSON.stringify({ ...draft, short_description: '', full_description: '' }));
+const emptyMaxDraft = { excluded_names: [], short_description: '', full_description: '' };
+
+test('ASO Pro Max retries the empty 66-character response with original evidence, filters and screenshot selection', async t => {
+  assert.equal(JSON.stringify(emptyMaxDraft).length, 66);
+  const calls = [];
+  const post = await fixture(t, async (content, options) => {
+    calls.push({ content, options });
+    if (calls.length === 1) return JSON.stringify(emptyMaxDraft);
+    return JSON.stringify({ ...draft, style_status: 'ready', full_description: maxFull, selected: [9,8,7,6,5,4,3,2] });
+  });
+  const { status, data } = await post('/api/aso', {
+    ...maxBody, description: 'Trace a kite through the sky. Old footer: no real money.',
+    screenshots: Array.from({ length: 9 }, (_, i) => ({ data: 'image' + i }))
+  });
+  assert.equal(status, 200);
+  assert.deepEqual(data.usage, { calls: 2, limit: 2 });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].content.filter(item => item.type === 'image').length, 9);
+  assert.deepEqual(calls[1].content.slice(0,-1), calls[0].content);
+  assert.match(calls[1].content.at(-1).text, /empty description/);
+  assert.match(calls[1].options.system, /generic footer alone/);
+  assert.deepEqual(calls[0].options.schema.properties.style_status.enum, ['ready', 'insufficient_details', 'incompatible']);
+  assert.deepEqual(calls[1].options.schema, calls[0].options.schema);
+  assert.deepEqual(data.selected, [8,7,6,5,4,3,2,1]);
+  assert.equal(data.fullDescription, maxFull);
+});
+
+test('ASO Pro Max enforces first-pass exclusions and forbids a third attempt on an unsafe retry', async t => {
+  let calls = 0;
+  const post = await fixture(t, async content => {
+    if (++calls === 1) return JSON.stringify({ ...emptyMaxDraft, excluded_names: ['Sky Path'], short_description: draft.short_description });
+    assert.match(content.at(-1).text, /Sky Path/);
+    return JSON.stringify({ ...draft, style_status: 'ready', full_description: maxFull + ' Sky Path.' });
+  });
   const { data, status } = await post('/api/aso', maxBody);
   assert.equal(status, 422);
+  assert.equal(calls, 2);
+  assert.equal(data.reason, 'terms');
+  assert.doesNotMatch(JSON.stringify(data), /Sky Path|shortDescription|fullDescription/);
+});
+
+test('ASO Pro Max reports empty descriptions without exceeding its call budget', async t => {
+  let calls = 0;
+  const post = await fixture(t, async () => { calls++; return JSON.stringify(emptyMaxDraft); });
+  const { data, status } = await post('/api/aso', maxBody);
+  assert.equal(calls, 2);
+  assert.equal(status, 422);
   assert.equal(data.code, 'style_conflict');
+  assert.equal(data.reason, 'empty');
+  assert.match(data.error, /порожній опис/);
   assert.equal(data.fullDescription, undefined);
+});
+
+for (const [reason, message] of [['incompatible', /основну механіку/], ['insufficient_details', /замало даних/]]) {
+  test('ASO Pro Max provides actionable feedback without retrying a declared conflict: ' + reason, async t => {
+    let calls = 0;
+    const post = await fixture(t, async () => {
+      calls++;
+      return JSON.stringify({ ...emptyMaxDraft, style_status: reason });
+    });
+    const { data, status } = await post('/api/aso', maxBody);
+    assert.equal(calls, 1);
+    assert.equal(status, 422);
+    assert.equal(data.code, 'style_conflict');
+    assert.equal(data.reason, reason);
+    assert.match(data.error, message);
+    assert.equal(data.shortDescription, undefined);
+    assert.equal(data.fullDescription, undefined);
+  });
+}
+
+test('ordinary ASO Pro keeps its original schema and handling of empty responses', async t => {
+  let calls = 0;
+  const post = await fixture(t, async (content, options) => {
+    calls++;
+    assert.equal(options.schema.properties.style_status, undefined);
+    return JSON.stringify(emptyMaxDraft);
+  });
+  const { status, data } = await post();
+  assert.equal(status, 502);
+  assert.equal(data.code, 'invalid_response');
+  assert.equal(calls, 1);
 });
 
 test('ASO Pro Max filters do not modify the original ASO Pro or TikTok styles', async t => {
